@@ -124,6 +124,9 @@ jobs:
     runs-on: macos-15-intel
     env:
       SQLITE3_LIB_DIR: /usr/lib
+      # The Intel image starts panes in bash, whose "default interactive shell
+      # is now zsh" notice scrolls into tests that read the screen back.
+      BASH_SILENCE_DEPRECATION_WARNING: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
