@@ -296,7 +296,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest ]
+        # This fork: the macOS leg runs upstream only. GitHub's arm64 macOS
+        # pool often never staffs it, which failed the whole run, and the fork
+        # release only follows a green run; the fork ships no macOS or nix build.
+        os: ${{ github.repository == 'RizRiyz/luvus' && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v30
