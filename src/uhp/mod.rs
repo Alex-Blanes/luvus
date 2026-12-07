@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use gateway::Gateway;
+pub(crate) use pairing::constant_time_eq;
 use pairing::Pairing;
 
 const DEFAULT_ACCESS_TTL: Duration = Duration::from_secs(24 * 60 * 60);

@@ -52,7 +52,7 @@ impl Pairing {
     }
 }
 
-fn constant_time_eq(expected: &[u8], candidate: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(expected: &[u8], candidate: &[u8]) -> bool {
     let mut difference = expected.len() ^ candidate.len();
     let length = expected.len().max(candidate.len());
     for index in 0..length {

@@ -112,6 +112,15 @@ Reconnects do not extend a finite lifetime. Browser storage is a bearer credenti
 store: pair only trusted browsers, use a stable HTTPS origin remotely, and pair
 again after a bridge restart. Blocked or private storage may not retain access.
 
+`luvus web --remember-devices` keeps paired browsers across restarts of the
+native bridge. It stores only a SHA-256 hash of each ticket, with the origin the
+browser paired from, its pairing and last-connected times, and any expiry, in an
+owner-only `web-devices.json` in the session directory. On restart it drops
+expired browsers, browsers whose origin is no longer allowed at startup, and the
+least recently connected ones beyond `--max-devices`; forgetting a browser is
+saved immediately. Pairing links are never saved. The development bridge
+(`npm start`, `npm run dev`) always keeps grants in memory.
+
 Verify real multi-tab pairing with the exact debug binary and an installed
 Chromium browser. The harness creates and cleans up its own home under `target/`:
 
@@ -151,7 +160,8 @@ npm start
 Open the fragment-bearing URL printed by the bridge. Every browser pairing code
 is one-use and is exchanged for an independent bridge ticket. The browser stores
 it in origin-scoped `localStorage` for reuse across tabs and browser restarts.
-Server-side grants remain in memory and are revoked when the bridge stops.
+Server-side grants remain in memory and are revoked when the bridge stops,
+unless the native bridge runs with `--remember-devices`.
 
 In a controlled terminal, click the terminal or the keyboard button to focus
 native input. Physical and mobile keyboards write directly to the PTY; shell

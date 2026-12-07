@@ -12,9 +12,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 
-use auth::BrowserAuthority;
-use server::{allowed_hosts, normalize_origin, normalize_public_origin, BridgeState};
+use auth::{BrowserAuthority, DeviceFile};
+use server::{
+    allowed_hosts, normalize_origin, normalize_public_origin, startup_allows_origin, BridgeState,
+};
 use uhp::UhpAccess;
+
+/// Where `--remember-devices` keeps paired browsers, in the session directory.
+const DEVICE_FILE: &str = "web-devices.json";
 
 /// How long the private launcher file for the auto-opened link is kept. The
 /// browser reads it immediately; the file only needs to outlive that read.
@@ -40,6 +45,7 @@ Options:
   --port <port>         loopback port (default: 4174; 0 selects a free port)
   --max-devices <1-8>   authorized browser devices (default: 2)
   --ticket-ttl <seconds> expire browser access after 1-86400 seconds (default: until bridge stops)
+  --remember-devices    keep paired browsers across bridge restarts
   --public-url <origin> public HTTPS origin used in pairing links
   --origin <origin>     allow a public HTTP(S) WebSocket origin (repeatable)
   --no-open             print the pairing URL without opening a browser
@@ -83,8 +89,6 @@ async fn run(session: String, options: Options) -> Result<()> {
             .map_err(anyhow::Error::msg)
             .context("could not establish scoped web authority")?,
     );
-    let (authority, initial) = BrowserAuthority::new(options.ticket_seconds, options.max_devices)
-        .map_err(anyhow::Error::msg)?;
     // Bind before building the state: the Host allowlist needs the real port,
     // which `--port 0` only learns here.
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(
@@ -95,6 +99,22 @@ async fn run(session: String, options: Options) -> Result<()> {
     .with_context(|| format!("could not bind Luvus Web to 127.0.0.1:{}", options.port))?;
     let port = listener.local_addr()?.port();
     let hosts = allowed_hosts(port, options.public_url.as_deref(), &options.origins);
+    let remembered = if options.remember_devices {
+        let path = crate::persist::ensure_server_session_dir()
+            .context("could not prepare the session directory for remembered browsers")?
+            .join(DEVICE_FILE);
+        Some(DeviceFile::lock(path).map_err(anyhow::Error::msg)?)
+    } else {
+        None
+    };
+    let origin_allowed = |origin: &str| startup_allows_origin(origin, &options.origins, &hosts);
+    let (mut authority, initial) = BrowserAuthority::new(
+        options.ticket_seconds,
+        options.max_devices,
+        remembered.map(|file| (file, &origin_allowed as &dyn Fn(&str) -> bool)),
+    )
+    .map_err(anyhow::Error::msg)?;
+    let restored = authority.status().paired_devices;
     let state = BridgeState::new(
         authority,
         Arc::clone(&uhp),
@@ -108,11 +128,21 @@ async fn run(session: String, options: Options) -> Result<()> {
     let base = options
         .public_url
         .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    let url = format!("{base}/#pair={}", initial.code);
+    let url = initial.map(|initial| format!("{base}/#pair={}", initial.code));
     println!("Luvus Web is ready for session '{session}'.");
-    println!("{url}");
     let context = crate::i18n::cli::Context::configured();
-    println!("{}", context.text("Pair this browser once within 5 minutes. Access is remembered across tabs and browser restarts."));
+    if let Some(url) = &url {
+        println!("{url}");
+        println!("{}", context.text("Pair this browser once within 5 minutes. Access is remembered across tabs and browser restarts."));
+    } else {
+        println!(
+            "Remembered browsers take every device slot, so there is no pairing link. \
+             Forget a browser in Devices, or restart with a larger --max-devices."
+        );
+    }
+    if restored > 0 {
+        println!("Restored {restored} remembered browser(s); they reconnect without pairing.");
+    }
     if let Some(seconds) = options.ticket_seconds {
         println!(
             "{}",
@@ -121,6 +151,8 @@ async fn run(session: String, options: Options) -> Result<()> {
                 &[("seconds", &seconds.to_string())]
             )
         );
+    } else if options.remember_devices {
+        println!("Browser access survives bridge restarts until you forget that browser.");
     } else {
         println!(
             "{}",
@@ -138,12 +170,14 @@ async fn run(session: String, options: Options) -> Result<()> {
     println!("Press Ctrl+C to stop the web bridge. Luvus and its panes will keep running.");
     let _launcher = if options.no_open {
         None
-    } else {
-        let launcher = open_browser_privately(&url);
+    } else if let Some(url) = &url {
+        let launcher = open_browser_privately(url);
         if launcher.is_none() {
             println!("Could not open a browser automatically; open the link above.");
         }
         launcher
+    } else {
+        None
     };
     if interactive {
         tokio::spawn(operator_links(state.clone(), base));
@@ -397,6 +431,7 @@ struct Options {
     public_url: Option<String>,
     origins: Vec<String>,
     no_open: bool,
+    remember_devices: bool,
 }
 
 impl Options {
@@ -409,6 +444,7 @@ impl Options {
         let mut public_url = None;
         let mut origins = Vec::new();
         let mut no_open = false;
+        let mut remember_devices = false;
         let mut index = 0;
         while index < args.len() {
             match args[index].as_str() {
@@ -416,6 +452,7 @@ impl Options {
                 "--control" => control = true,
                 "--read-only" => read_only = true,
                 "--no-open" => no_open = true,
+                "--remember-devices" => remember_devices = true,
                 "--port" => {
                     let raw = args.get(index + 1).ok_or("--port requires a value")?;
                     port = raw
@@ -477,6 +514,7 @@ impl Options {
             public_url,
             origins,
             no_open,
+            remember_devices,
         }))
     }
 }
@@ -574,6 +612,14 @@ mod tests {
         assert_eq!(options.port, 4174);
         assert_eq!(options.max_devices, 2);
         assert!(options.origins.is_empty());
+        assert!(
+            !options.remember_devices,
+            "paired browsers are forgotten on exit"
+        );
+        let remembering = Options::parse(&strings(&["--remember-devices"]))
+            .unwrap()
+            .unwrap();
+        assert!(remembering.remember_devices);
     }
 
     /// Only a complete HTTPS origin typed by the operator widens what the
