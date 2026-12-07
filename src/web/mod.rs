@@ -89,6 +89,7 @@ async fn run(session: String, options: Options) -> Result<()> {
             .map_err(anyhow::Error::msg)
             .context("could not establish scoped web authority")?,
     );
+    tokio::spawn(Arc::clone(&uhp).supervise());
     // Bind before building the state: the Host allowlist needs the real port,
     // which `--port 0` only learns here.
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(
