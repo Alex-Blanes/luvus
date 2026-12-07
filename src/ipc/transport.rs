@@ -7,6 +7,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(windows)]
@@ -97,7 +99,12 @@ fn connect_for_liveness(path: &Path) -> io::Result<Conn> {
 /// stand-in for a cloned `UnixStream`. Clones share the full-duplex socket, so
 /// one clone can read while another writes (as `try_clone` did before).
 #[derive(Clone)]
-pub struct Conn(Arc<Stream>);
+pub struct Conn(
+    Arc<Stream>,
+    /// Windows receive timeout in ms, 0 = none. See [`Conn::wait_readable`].
+    #[cfg(windows)]
+    Arc<AtomicU64>,
+);
 
 #[cfg(unix)]
 impl std::os::fd::AsRawFd for Conn {
@@ -115,13 +122,17 @@ pub enum TimeoutMode {
 
 impl Conn {
     fn new(stream: Stream) -> Self {
-        Conn(Arc::new(stream))
+        Conn(
+            Arc::new(stream),
+            #[cfg(windows)]
+            Arc::default(),
+        )
     }
 
     /// Bound control-plane requests such as cross-session search. Unix local
-    /// sockets support kernel timeouts; named pipes may report Unsupported, in
-    /// which case the connection becomes nonblocking so the caller can enforce
-    /// an application deadline without leaving a blocked worker behind.
+    /// sockets support kernel timeouts. Named pipes have none: reads give up
+    /// with `WouldBlock` after `timeout` (PeekNamedPipe polling) and writes
+    /// stay blocking, so the caller enforces an application deadline.
     pub fn set_timeouts(&self, timeout: Duration) -> io::Result<TimeoutMode> {
         let receive = self.set_recv_timeout(timeout)?;
         let send = self.set_send_timeout(timeout)?;
@@ -139,12 +150,13 @@ impl Conn {
         match self.0.set_recv_timeout(Some(timeout)) {
             Ok(()) => Ok(TimeoutMode::Kernel),
             Err(_) => {
-                // Named pipes reject kernel timeouts. PIPE_NOWAIT on an
-                // overlapped client handle also fails after a write, so Windows
-                // deadline readers poll with PeekNamedPipe instead of changing mode.
+                // Named pipes reject kernel timeouts. PIPE_NOWAIT fails after a
+                // write and would also cut this handle's writes short, so
+                // Windows reads poll with PeekNamedPipe instead of changing mode.
                 #[cfg(windows)]
                 {
-                    let _ = timeout;
+                    let millis = timeout.as_millis().clamp(1, u128::from(u32::MAX)) as u64;
+                    self.1.store(millis, Ordering::Release);
                     Ok(TimeoutMode::Nonblocking)
                 }
                 #[cfg(not(windows))]
@@ -161,6 +173,9 @@ impl Conn {
         match self.0.set_send_timeout(Some(timeout)) {
             Ok(()) => Ok(TimeoutMode::Kernel),
             Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                // Windows named pipes keep blocking writes: under PIPE_NOWAIT a
+                // frame bigger than the pipe buffer comes out short.
+                #[cfg(not(windows))]
                 self.0.set_nonblocking(true)?;
                 Ok(TimeoutMode::Nonblocking)
             }
@@ -168,12 +183,39 @@ impl Conn {
         }
     }
 
-    /// Restore blocking I/O after a named-pipe timeout fallback. Unix kernel
+    /// Restore blocking reads after a non-kernel timeout fallback. Unix kernel
     /// timeouts do not change this mode, so callers use this only when
     /// `set_timeouts` returned [`TimeoutMode::Nonblocking`].
     pub fn set_blocking(&self) -> io::Result<()> {
-        use interprocess::local_socket::traits::Stream as _;
-        self.0.set_nonblocking(false)
+        #[cfg(windows)]
+        {
+            self.1.store(0, Ordering::Release);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            use interprocess::local_socket::traits::Stream as _;
+            self.0.set_nonblocking(false)
+        }
+    }
+
+    /// Emulate `SO_RCVTIMEO` on a named pipe: wait for input up to the
+    /// receive timeout, then report `WouldBlock`. A closed peer surfaces as
+    /// the PeekNamedPipe error instead of an ambiguous zero-byte read.
+    #[cfg(windows)]
+    fn wait_readable(&self) -> io::Result<()> {
+        let millis = self.1.load(Ordering::Acquire);
+        if millis == 0 {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(millis);
+        while !self.recv_has_data()? {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     /// True when a Windows deadline reader can issue a blocking read without
@@ -397,6 +439,8 @@ pub const fn nonblocking_zero_is_pending() -> bool {
 
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        self.wait_readable()?;
         (&*self.0).read(buf)
     }
 }
@@ -700,6 +744,81 @@ mod windows_security_tests {
             Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32),
             "expected ERROR_PIPE_BUSY after write, got {error}"
         );
+    }
+
+    /// Terminal and event streams put a read deadline on the server conn and
+    /// then write frames far bigger than the pipe buffer to a polling reader.
+    #[test]
+    fn deadline_mode_keeps_large_writes_whole_and_bounds_reads() {
+        use std::io::BufRead as _;
+
+        let path = test_pipe("deadline-large-write");
+        let listener = bind(&path).expect("bind owner-only named pipe");
+        let client_path = path.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut conn = connect(&client_path).expect("same-user client connects");
+            let mut reader = io::BufReader::new(conn.clone());
+            let mut ack = String::new();
+            reader.read_line(&mut ack).unwrap();
+            // Read late, like the UHP gateway's 10 ms PeekNamedPipe poll.
+            std::thread::sleep(Duration::from_millis(300));
+            let mut frame = String::new();
+            reader.read_line(&mut frame).unwrap();
+            conn.write_all(b"ping\n").unwrap();
+            conn.flush().unwrap();
+            let _ = done_rx.recv();
+            (ack, frame.trim_end().len())
+        });
+        let mut server = Conn::new(listener.accept().expect("accept same-user client"));
+        writeln!(server, "ack").unwrap();
+        server.flush().unwrap();
+        assert_eq!(
+            server.set_timeouts(Duration::from_millis(100)).unwrap(),
+            TimeoutMode::Nonblocking
+        );
+
+        let frame = "x".repeat(256 * 1024);
+        writeln!(server, "{frame}")
+            .and_then(|()| server.flush())
+            .expect("a frame bigger than the pipe buffer must be written whole");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut input = Vec::new();
+        let mut chunk = [0_u8; 64];
+        while !input.ends_with(b"\n") {
+            assert!(Instant::now() < deadline, "client input never arrived");
+            match server.read(&mut chunk) {
+                Ok(read) => input.extend_from_slice(&chunk[..read]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("unexpected read error: {error}"),
+            }
+        }
+        assert_eq!(input, b"ping\n");
+
+        let started = Instant::now();
+        let error = server.read(&mut chunk).expect_err("no input is pending");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(100) && waited < Duration::from_secs(2),
+            "an idle read must honour the 100 ms deadline, waited {waited:?}"
+        );
+
+        done_tx.send(()).unwrap();
+        let (ack, received) = client.join().unwrap();
+        assert_eq!(ack, "ack\n");
+        assert_eq!(received, frame.len());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match server.read(&mut chunk) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "peer close was never reported");
+                }
+                Ok(0) | Err(_) => break,
+                Ok(read) => panic!("unexpected {read} bytes after peer close"),
+            }
+        }
     }
 
     #[test]
