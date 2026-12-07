@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 const PAIRING_SECONDS: u64 = 5 * 60;
 const DEVICE_FILE_VERSION: u32 = 1;
+/// How long a starting bridge waits for the device-file lock before giving up.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Eight remembered browsers take about two KiB; a far larger file is not ours.
 const MAX_DEVICE_FILE_BYTES: u64 = 64 * 1024;
 /// How long a device must have had no open connection before the operator's
@@ -435,9 +437,17 @@ impl DeviceFile {
         let lock = options
             .open(&lock_path)
             .map_err(|error| format!("cannot open {}: {error}", lock_path.display()))?;
-        lock.try_lock_exclusive().map_err(|_| {
-            "another luvus web already remembers browsers for this session".to_string()
-        })?;
+        // A restarting bridge, or a just-forked child that has not exec'd yet, can hold
+        // the lock for a moment after the previous owner let go: wait briefly first.
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
+        while lock.try_lock_exclusive().is_err() {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "another luvus web already remembers browsers for this session".to_string(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         Ok(Self { path, _lock: lock })
     }
 
