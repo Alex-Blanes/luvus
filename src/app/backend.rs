@@ -377,6 +377,7 @@ impl App {
             modes.application_cursor,
             modes.protocol,
             self.config.shift_enter_bytes(),
+            cfg!(windows),
         )
         .ok_or_else(|| {
             BackendError::mutation(
@@ -1716,10 +1717,11 @@ fn backend_key_bytes(
     application_cursor: bool,
     protocol: crate::terminal::keyboard::KeyboardProtocol,
     newline: &[u8],
+    conpty: bool,
 ) -> Option<Vec<u8>> {
     let event = backend::control_key(key)?;
     let mut bytes =
-        super::input::encode_key_with_modes(&event, newline, application_cursor, protocol)?;
+        super::input::encode_pane_key(&event, newline, application_cursor, protocol, conpty)?;
     // A logical stream key is a complete tap, not a held physical key. Apps
     // requesting Kitty event types must not be left with a pressed key forever.
     if protocol.reports_event_types() {
@@ -2489,7 +2491,7 @@ mod tests {
     fn logical_keys_are_strict_and_mode_aware() {
         use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
         let legacy = |key: &str, app_cursor: bool| {
-            backend_key_bytes(key, app_cursor, KeyboardProtocol::Legacy, b"\n")
+            backend_key_bytes(key, app_cursor, KeyboardProtocol::Legacy, b"\n", false)
         };
         assert_eq!(legacy("left", false).unwrap(), b"\x1b[D");
         assert_eq!(legacy("left", true).unwrap(), b"\x1bOD");
@@ -2518,13 +2520,16 @@ mod tests {
             ("ctrl-enter", &b"\x1b[13;5u"[..]),
             ("ctrl-shift-enter", &b"\x1b[13;6u"[..]),
         ] {
-            assert_eq!(backend_key_bytes(key, false, kitty, b"\n").unwrap(), bytes);
+            assert_eq!(
+                backend_key_bytes(key, false, kitty, b"\n", false).unwrap(),
+                bytes
+            );
         }
         let report_all = KeyboardProtocol::Kitty {
             flags: KittyKeyboardFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
         };
         assert_eq!(
-            backend_key_bytes("ctrl-shift-space", false, report_all, b"\n").unwrap(),
+            backend_key_bytes("ctrl-shift-space", false, report_all, b"\n", false).unwrap(),
             b"\x1b[32;6u"
         );
         let events = KeyboardProtocol::Kitty {
@@ -2532,25 +2537,46 @@ mod tests {
                 | KittyKeyboardFlags::REPORT_EVENT_TYPES,
         };
         assert_eq!(
-            backend_key_bytes("ctrl-enter", false, events, b"\n").unwrap(),
+            backend_key_bytes("ctrl-enter", false, events, b"\n", false).unwrap(),
             b"\x1b[13;5u\x1b[13;5:3u"
         );
         assert_eq!(
-            backend_key_bytes("ctrl-shift-a", false, events, b"\n").unwrap(),
+            backend_key_bytes("ctrl-shift-a", false, events, b"\n", false).unwrap(),
             b"\x1b[97;6u\x1b[97;6:3u"
         );
         assert_eq!(
-            backend_key_bytes("ctrl-shift-space", false, events, b"\n").unwrap(),
+            backend_key_bytes("ctrl-shift-space", false, events, b"\n", false).unwrap(),
             b"\x1b[32;6u\x1b[32;6:3u"
         );
         assert_eq!(
-            backend_key_bytes("ctrl-left", false, events, b"\n").unwrap(),
+            backend_key_bytes("ctrl-left", false, events, b"\n", false).unwrap(),
             b"\x1b[1;5D\x1b[1;5:3D"
         );
         assert_eq!(
-            backend_key_bytes("backspace", false, events, b"\n").unwrap(),
+            backend_key_bytes("backspace", false, events, b"\n", false).unwrap(),
             b"\x7f"
         );
+    }
+
+    #[test]
+    fn conpty_named_keys_become_win32_records_unless_kitty_was_negotiated() {
+        use crate::terminal::keyboard::{KeyboardProtocol, KittyKeyboardFlags};
+        let conpty = |key: &str, protocol| backend_key_bytes(key, false, protocol, b"\n", true);
+        assert_eq!(
+            conpty("up", KeyboardProtocol::Legacy).unwrap(),
+            b"\x1b[38;72;0;1;256;1_\x1b[38;72;0;0;256;1_"
+        );
+        assert_eq!(
+            conpty("ctrl-left", KeyboardProtocol::Legacy).unwrap(),
+            b"\x1b[37;75;0;1;264;1_\x1b[37;75;0;0;264;1_"
+        );
+        // Text keys keep their bytes: ConPTY already turns them into the right records.
+        assert_eq!(conpty("ctrl-a", KeyboardProtocol::Legacy).unwrap(), b"\x01");
+        assert_eq!(conpty("enter", KeyboardProtocol::Legacy).unwrap(), b"\r");
+        let kitty = KeyboardProtocol::Kitty {
+            flags: KittyKeyboardFlags::DISAMBIGUATE_ESCAPE_CODES,
+        };
+        assert_eq!(conpty("ctrl-left", kitty).unwrap(), b"\x1b[1;5D");
     }
 
     #[test]

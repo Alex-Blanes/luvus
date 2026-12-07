@@ -4853,9 +4853,13 @@ impl App {
             return false;
         };
         let modes = pane.key_encoding_modes();
-        let Some(bytes) =
-            encode_key_with_modes(&key, &newline, modes.application_cursor, modes.protocol)
-        else {
+        let Some(bytes) = encode_pane_key(
+            &key,
+            &newline,
+            modes.application_cursor,
+            modes.protocol,
+            cfg!(windows),
+        ) else {
             return false;
         };
         if scroll_to_bottom {
@@ -5843,6 +5847,24 @@ fn encode_key(
     } else {
         KeyboardProtocol::Legacy
     };
+    encode_key_with_modes(key, newline, app_cursor, protocol)
+}
+
+/// Bytes for a key typed into a local pane. `conpty` is true on Windows, where the pane is a
+/// ConPTY: named keys must go as Win32 records (see `keyboard::win32_input_record`) unless the
+/// child negotiated Kitty, whose CSI-u ConPTY passes through untouched.
+pub(super) fn encode_pane_key(
+    key: &KeyEvent,
+    newline: &[u8],
+    app_cursor: bool,
+    protocol: KeyboardProtocol,
+    conpty: bool,
+) -> Option<Vec<u8>> {
+    if conpty && protocol == KeyboardProtocol::Legacy {
+        if let Some(records) = crate::terminal::keyboard::win32_input_record(key) {
+            return Some(records);
+        }
+    }
     encode_key_with_modes(key, newline, app_cursor, protocol)
 }
 
