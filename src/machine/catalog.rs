@@ -1,7 +1,6 @@
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
 use fs2::FileExt;
@@ -16,7 +15,6 @@ const MAX_LABEL_CHARS: usize = 64;
 const MAX_DESTINATION_BYTES: usize = 255;
 const MAX_REMOTE_BINARY_BYTES: usize = 1024;
 pub(crate) const MAX_ENABLED_ENDPOINTS: usize = 16;
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,7 +165,7 @@ pub(super) fn acquire_lock() -> Result<CatalogLock> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(CatalogLock { _file: file })
 }
@@ -369,47 +367,10 @@ fn save(catalog: &Catalog) -> Result<()> {
 }
 
 pub(super) fn write_private_json(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("machine catalog has no parent directory"))?;
-    fs::create_dir_all(parent)?;
     if bytes.len() as u64 > MAX_CATALOG_BYTES {
         return Err(anyhow!("machine catalog exceeds its size limit"));
     }
-    let (temporary, mut file) = (0..16)
-        .find_map(|_| {
-            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let temporary =
-                path.with_extension(format!("json.{}.{sequence}.tmp", std::process::id()));
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&temporary) {
-                Ok(file) => Some(Ok((temporary, file))),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(error) => Some(Err(error)),
-            }
-        })
-        .transpose()?
-        .ok_or_else(|| anyhow!("could not reserve a machine catalog temporary file"))?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        crate::platform::atomic_replace_file(&temporary, path)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    Ok(crate::persist::write_private_file(path, bytes)?)
 }
 
 pub(crate) fn validate_id(id: &str) -> Result<()> {
@@ -481,6 +442,7 @@ pub(super) fn validate_remote_binary(binary: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn prepared_write_failure_has_recovery_details_and_retains_cause() {

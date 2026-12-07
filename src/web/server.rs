@@ -314,6 +314,11 @@ async fn websocket(
     if !allowed {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .and_then(normalize_origin)
+        .unwrap_or_default();
     // Held through the authentication window and released once the socket
     // either authenticates or is closed, so unauthenticated sockets cannot
     // pile up without bound.
@@ -324,11 +329,11 @@ async fn websocket(
         .max_message_size(MAX_PAYLOAD)
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
-            client(socket, state, pending).await;
+            client(socket, state, pending, origin).await;
         })
 }
 
-async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard) {
+async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard, origin: String) {
     let (mut sink, mut source) = socket.split();
     let authenticated = tokio::time::timeout(Duration::from_secs(5), source.next()).await;
     let Some(Ok(Message::Text(text))) = authenticated.ok().flatten() else {
@@ -343,14 +348,15 @@ async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard)
         let _ = sink.send(Message::Close(None)).await;
         return;
     }
-    let authentication = state
-        .authority
-        .lock()
-        .expect("browser authority poisoned")
-        .authenticate(
+    let (authentication, remembered) = {
+        let mut authority = state.authority.lock().expect("browser authority poisoned");
+        let authentication = authority.authenticate(
             frame.get("code").and_then(Value::as_str),
             frame.get("ticket").and_then(Value::as_str),
+            &origin,
         );
+        (authentication, authority.remembers())
+    };
     let Some(authentication) = authentication else {
         let _ = sink
             .send(text_message(json!({
@@ -406,7 +412,7 @@ async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard)
     });
     if let Some(expires_at) = authentication.expires_at {
         ready["expires_at"] = Value::from(expires_at);
-    } else {
+    } else if !remembered {
         ready["expires_on_close"] = Value::Bool(true);
     }
     if let Some(ticket) = authentication.ticket {
@@ -817,6 +823,7 @@ async fn open_stream(
     let stream_id = id.clone();
     let sender = outgoing.clone();
     let task_closed = Arc::clone(&closed);
+    let uhp = Arc::clone(&state.uhp);
     let task = tokio::spawn(async move {
         let mut reader = BufReader::new(reader);
         let mut acknowledged = false;
@@ -835,7 +842,7 @@ async fn open_stream(
                         "type": "response",
                         "id": stream_id,
                         "result": frame.get("result").cloned(),
-                        "error": frame.get("error").cloned(),
+                        "error": uhp.browser_error(frame.get("error")),
                     })
                 } else if let Some(id) = frame.get("id").and_then(Value::as_str) {
                     json!({
@@ -1137,6 +1144,17 @@ fn allow_origin(origins: &mut Vec<String>, hosts: &mut Vec<String>, origin: &str
     }
 }
 
+/// Whether a remembered browser's origin is one this bridge answers to as
+/// started: an `--origin`, or a page served from a startup host (loopback on
+/// this port or `--public-url`). Origins pasted into an earlier run's
+/// terminal are not.
+pub(super) fn startup_allows_origin(origin: &str, origins: &[String], hosts: &[String]) -> bool {
+    origins.iter().any(|allowed| allowed == origin)
+        || origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| host_allowed(authority, hosts))
+}
+
 pub(super) fn host_allowed(host: &str, allowed: &[String]) -> bool {
     let host = canonical_host(host.trim());
     !host.is_empty() && allowed.contains(&host)
@@ -1288,6 +1306,33 @@ mod tests {
             HeaderValue::from_static("http://abc.ngrok-free.app"),
         );
         assert!(!origin_allowed(&headers, &origins), "scheme must match");
+    }
+
+    #[test]
+    fn remembered_origins_must_still_be_configured() {
+        let origins = vec!["https://phone.example".to_string()];
+        let hosts = allowed_hosts(4174, Some("https://tunnel.example"), &origins);
+        for allowed in [
+            "http://127.0.0.1:4174",
+            "http://localhost:4174",
+            "https://phone.example",
+            "https://tunnel.example",
+        ] {
+            assert!(
+                startup_allows_origin(allowed, &origins, &hosts),
+                "{allowed}"
+            );
+        }
+        for removed in [
+            "http://127.0.0.1:4175",
+            "https://abc.ngrok-free.app",
+            "https://sub.phone.example",
+        ] {
+            assert!(
+                !startup_allows_origin(removed, &origins, &hosts),
+                "{removed}"
+            );
+        }
     }
 
     #[test]

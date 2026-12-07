@@ -29,7 +29,8 @@ This command:
 
 The pairing link works **once** and expires after five minutes. Pair a browser
 once, then use the plain address in more tabs or after restarting the browser.
-Access is remembered until the bridge stops or that browser is revoked. To pair
+Access is remembered until the bridge stops or that browser is revoked; with
+`--remember-devices` it also survives bridge restarts. To pair
 another browser or device, press **Enter** in the terminal running `luvus web`:
 it prints a new one-use link each time.
 
@@ -133,12 +134,44 @@ The lifetime starts when a browser pairs; reconnecting does not extend it.
 using it, and frees its pairing slot. Other browsers, the server, and running
 terminals are not affected. Confirm the action, then use a new QR/code to pair
 again when you want to reconnect. Use this on a shared computer. After a bridge
-restart, pair again; remembered browser tickets do not restore revoked authority
-or survive the bridge's shutdown.
+restart, pair again, unless the bridge remembers browsers as described below.
 
 The device limit cannot be reduced below the number of paired
 devices plus unspent pairing links, and a browser can never raise it above the
 `--max-devices` value the bridge started with.
+
+### Remember browsers across bridge restarts
+
+By default paired browsers live only in the bridge's memory, so restarting it
+(a reboot, an update, or restarting its service) means pairing every browser
+again. To keep them, opt in when starting the bridge:
+
+```sh
+luvus web --control --remember-devices
+```
+
+The bridge then keeps paired browsers in `web-devices.json` in the session's
+state directory (`~/.luvus` for the default session, `~/.luvus/sessions/<name>`
+for a named one), readable only by your user. For each browser it stores a
+SHA-256 hash of the ticket, never the ticket itself, the origin the browser
+paired from, when it paired and was last connected, and its expiry under
+`--ticket-ttl`. Pairing links are never saved. When the bridge starts again:
+
+- A remembered browser works only from the origin it paired from, and only while
+  that origin is still allowed at startup: loopback on the same port,
+  `--public-url`, or an `--origin`. Drop an origin and its browsers are
+  forgotten. Addresses pasted into the terminal of an earlier run are not
+  remembered.
+- Expired browsers are dropped, and a shorter `--ticket-ttl` also applies to
+  browsers paired before it.
+- With a lower `--max-devices`, the browsers connected most recently are kept.
+  If remembered browsers take every slot, no pairing link is printed; press
+  Enter for one, which replaces the browser disconnected longest.
+- **Disconnect this browser** and reclaimed slots are forgotten for good.
+- A damaged file, or one that other users can read, is ignored with a warning,
+  and the bridge starts with no remembered browsers.
+
+Only one bridge per session can remember browsers at a time.
 
 Pressing Enter in the bridge's terminal also recovers a device slot. When the
 limit is full, the new link replaces the oldest link nobody has used yet. If
@@ -300,7 +333,8 @@ These operations have different effects:
 |---|---|
 | Close a browser tab | Disconnects only that browser client |
 | Disconnect this browser in Devices | Revokes its remembered ticket and disconnects all tabs using it; other browsers and running terminals are not affected |
-| Press Ctrl+C in `luvus web` | Stops the bridge and revokes its browser authority |
+| Press Ctrl+C in `luvus web` | Stops the bridge and revokes its browser authority; with `--remember-devices`, paired browsers return when it starts again |
+| Restart the Luvus server | The bridge gets new scoped authority on its own; open tabs reconnect within seconds |
 | Detach or close the TUI | Leaves the server and panes running |
 | Run `luvus server stop` | Stops the selected server and its live PTYs |
 
@@ -324,7 +358,9 @@ These operations have different effects:
   authenticating connections, request-rate limits, and outbound backpressure.
 - A paired browser can lower the device limit but never raise it above the
   operator's `--max-devices`.
-- Bridge authority is process-bound. Stopping the bridge revokes it.
+- Bridge authority is process-bound. Stopping the bridge revokes it, except
+  that `--remember-devices` keeps paired browsers, stored as ticket hashes in an
+  owner-only file and bound to the origin each one paired from.
 
 For the underlying automation boundary, see [UHP Remote
 Access](/docs/uhp/remote-access/).
@@ -341,7 +377,7 @@ reverse proxy, then paste its HTTPS address into the terminal running
 
 Pairing links are one-use and expire after five minutes. Pair each browser
 profile once, then reuse the plain address in any tab. If you restarted the
-bridge, revoked access, reached an explicit ticket expiry, cleared browser
+bridge without `--remember-devices`, revoked access, reached an explicit ticket expiry, cleared browser
 storage, or changed the address, pair again. A stable HTTPS tunnel origin keeps
 the browser's saved access available across visits. Private browsing and blocked
 storage may retain access only for the current tab.
