@@ -331,12 +331,12 @@ universal harness protocol:
   uhp schema                print the complete installed UHP JSON Schema bundle
   uhp snapshot              print a fenced session snapshot for harness bootstrap
   uhp events                stream sequenced UHP events
-  uhp access [--machines] [--control] [--ttl <seconds> | --no-expiry]
+  uhp access [--machines] [--control [--allow-layout]] [--ttl <seconds> | --no-expiry]
                              expose scoped UHP through a private provider endpoint
   uhp proxy                 forward one JSON request from stdin to the selected server
 
 web access:
-  web [--control|--read-only] [--port <port>] [--max-devices <1-8>] [--ticket-ttl <seconds>] [--remember-devices] [--public-url <origin>] [--origin <origin>] [--no-open]
+  web [--control [--allow-layout]|--read-only] [--port <port>] [--max-devices <1-8>] [--ticket-ttl <seconds>] [--remember-devices] [--public-url <origin>] [--origin <origin>] [--no-open]
                              serve the optional loopback browser client (read-only by default)
 
 sessions:
@@ -5090,9 +5090,9 @@ mod tests {
     #[test]
     fn uhp_help_includes_transport_neutral_access() {
         let help = rendered_topic_help("uhp", None);
-        assert!(
-            help.contains("uhp access [--machines] [--control] [--ttl <seconds> | --no-expiry]")
-        );
+        assert!(help.contains(
+            "uhp access [--machines] [--control [--allow-layout]] [--ttl <seconds> | --no-expiry]"
+        ));
         assert!(help.contains("private provider endpoint"));
     }
 

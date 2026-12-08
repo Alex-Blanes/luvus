@@ -16,7 +16,7 @@ const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 const TOKEN_REFRESH_WINDOW: u64 = 5 * 60;
 const MAX_ACCESS_TTL_SECS: u64 = 24 * 60 * 60;
 const ACCESS_USAGE: &str =
-    "usage: luvus uhp access [--machines] [--control] [--ttl <seconds> | --no-expiry]";
+    "usage: luvus uhp access [--machines] [--control [--allow-layout]] [--ttl <seconds> | --no-expiry]";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum AccessMode {
@@ -46,6 +46,7 @@ struct AccessOptions {
     mode: AccessMode,
     lifetime: AccessLifetime,
     machines: bool,
+    layout: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,6 +70,7 @@ impl AccessSession {
         mode: AccessMode,
         lifetime: AccessLifetime,
         machines: bool,
+        layout: bool,
         context: crate::i18n::cli::Context,
     ) -> Result<Self> {
         probe_server(context)?;
@@ -91,7 +93,7 @@ impl AccessSession {
             "luv_access_{}",
             crate::terminal::backend::random_id().map_err(anyhow::Error::msg)?
         );
-        let gateway = Gateway::start_with_machines(
+        let gateway = Gateway::start_with_access(
             crate::persist::cli_socket_path(),
             client_token,
             authority_expires_at,
@@ -99,6 +101,7 @@ impl AccessSession {
             pairing,
             mode,
             machines,
+            layout,
         )
         .map_err(|_| anyhow!(context.text("Could not start the private UHP access gateway.")))?;
         Ok(Self {
@@ -163,8 +166,13 @@ impl Drop for AccessSession {
 /// the descriptor to any compatible client without knowing Luvus internals.
 pub(crate) fn run_cli(args: &[String], context: crate::i18n::cli::Context) -> Result<i32> {
     let options = parse_options(args, context)?;
-    let mut access =
-        AccessSession::start(options.mode, options.lifetime, options.machines, context)?;
+    let mut access = AccessSession::start(
+        options.mode,
+        options.lifetime,
+        options.machines,
+        options.layout,
+        context,
+    )?;
     shutdown::install();
     println!("{}", serde_json::to_string(&access.descriptor())?);
     std::io::stdout().flush()?;
@@ -187,6 +195,7 @@ fn parse_options(args: &[String], context: crate::i18n::cli::Context) -> Result<
     let mut mode = AccessMode::ReadOnly;
     let mut lifetime = None;
     let mut machines = false;
+    let mut layout = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -196,6 +205,10 @@ fn parse_options(args: &[String], context: crate::i18n::cli::Context) -> Result<
             }
             "--machines" if !machines => {
                 machines = true;
+                index += 1;
+            }
+            "--allow-layout" if !layout => {
+                layout = true;
                 index += 1;
             }
             "--ttl" if lifetime.is_none() => {
@@ -221,10 +234,18 @@ fn parse_options(args: &[String], context: crate::i18n::cli::Context) -> Result<
             }
         }
     }
+    // Layout only adds writes, so it needs Control.
+    if layout && mode != AccessMode::Control {
+        return Err(anyhow!(crate::i18n::cli::help(
+            ACCESS_USAGE,
+            context.language()
+        )));
+    }
     Ok(AccessOptions {
         mode,
         lifetime: lifetime.unwrap_or(AccessLifetime::Finite(DEFAULT_ACCESS_TTL)),
         machines,
+        layout,
     })
 }
 
@@ -454,6 +475,7 @@ mod tests {
                 mode: AccessMode::ReadOnly,
                 lifetime: AccessLifetime::Finite(DEFAULT_ACCESS_TTL),
                 machines: false,
+                layout: false,
             }
         );
         assert_eq!(
@@ -462,6 +484,7 @@ mod tests {
                 mode: AccessMode::Control,
                 lifetime: AccessLifetime::Finite(DEFAULT_ACCESS_TTL),
                 machines: false,
+                layout: false,
             }
         );
         assert_eq!(
@@ -474,6 +497,7 @@ mod tests {
                 mode: AccessMode::Control,
                 lifetime: AccessLifetime::Finite(Duration::from_secs(7200)),
                 machines: false,
+                layout: false,
             }
         );
         assert_eq!(
@@ -482,6 +506,7 @@ mod tests {
                 mode: AccessMode::ReadOnly,
                 lifetime: AccessLifetime::Process,
                 machines: false,
+                layout: false,
             }
         );
         assert_eq!(
@@ -490,6 +515,7 @@ mod tests {
                 mode: AccessMode::Control,
                 lifetime: AccessLifetime::Finite(DEFAULT_ACCESS_TTL),
                 machines: true,
+                layout: false,
             }
         );
     }
@@ -507,6 +533,32 @@ mod tests {
             vec!["--control".into(), "--control".into()],
         ] {
             assert!(parse_options(&args, context).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn layout_access_needs_control_and_is_given_once() {
+        let context = crate::i18n::cli::Context::for_language(crate::i18n::cli::Language::En);
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            parse_options(&args, context)
+        };
+        assert!(!parse(&["--control"]).unwrap().layout);
+        for args in [
+            &["--control", "--allow-layout"][..],
+            &["--allow-layout", "--control"],
+            &["--machines", "--control", "--allow-layout"],
+        ] {
+            let options = parse(args).unwrap();
+            assert!(options.layout, "{args:?}");
+            assert_eq!(options.mode, AccessMode::Control, "{args:?}");
+        }
+        for args in [
+            &["--allow-layout"][..],
+            &["--machines", "--allow-layout"],
+            &["--allow-layout", "--allow-layout", "--control"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
         }
     }
 

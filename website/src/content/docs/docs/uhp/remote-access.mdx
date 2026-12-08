@@ -29,6 +29,7 @@ luvus uhp access
 luvus uhp access --ttl 7200
 luvus uhp access --control --ttl 3600
 luvus uhp access --machines --control --ttl 3600
+luvus uhp access --control --allow-layout --ttl 3600
 luvus uhp access --no-expiry
 ```
 
@@ -45,6 +46,24 @@ foreground command exits or is interrupted.
 can inspect redacted profiles and run bounded status/session probes. Control
 access can add, rename, enable, disable, and remove profiles and advertises the
 additional `machine` scope. Without this flag, machine methods are absent.
+
+`--allow-layout`, accepted only with `--control`, adds `terminal.backend.create`
+and `terminal.backend.close` to the effective methods when the owner advertises
+them. Create starts only the configured shell: before forwarding, the gateway
+answers `invalid_params` with `dispatch:"not_started"` to any `command` key,
+even `null`, and to a `cwd` with control characters or a leading pair of
+slashes or backslashes (UNC or device paths). The owner still requires an
+absolute existing `cwd`, an explicit `placement`, and a boolean `focus`. Close
+requires the full runtime locator: `server_generation`, `terminal_id`, and
+`pane_id`, plus an optional `expected_root`. Closing keeps the desktop's
+workspace, tab, and focus, but it cancels a pane search, the scrollback
+position, and any pending mode in the TUI, and it can change the remembered tab
+of the closed terminal's project. Scopes and the descriptor do not change.
+
+Even without `--allow-layout`, Control permits `automation.create`,
+`automation.update`, and `automation.run`. An automation worker can open a new
+tab, pane, or worktree and start an agent with the access the automation asks
+for, so treat Control as able to start agents in new terminals.
 
 The descriptor includes:
 
@@ -83,7 +102,8 @@ pane. It uses the same key vocabulary as local `luvus agent keys`, including
 `ctrl+z`, printable Unicode, and composed sequences such as `["esc","[","Z"]`.
 This vocabulary is wider than a terminal control stream's `send_key` action.
 A bad batch queues no prefix; success means queued, not consumed. `agent.send`,
-raw pane input, agent launch/fork, and pane close remain forbidden.
+raw pane input, agent launch/fork, and pane close remain forbidden; only
+`--allow-layout` adds the identity-checked `terminal.backend.close`.
 
 Control also permits `pane.rename` with the existing `pane` and `name` parameters;
 read-only Access denies it. Rename retains the owner name validation and

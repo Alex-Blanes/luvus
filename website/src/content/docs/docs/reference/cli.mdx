@@ -275,12 +275,12 @@ universal harness protocol:
   uhp schema                print the complete installed UHP JSON Schema bundle
   uhp snapshot              print a fenced session snapshot for harness bootstrap
   uhp events                stream sequenced UHP events
-  uhp access [--machines] [--control] [--ttl <seconds> | --no-expiry]
+  uhp access [--machines] [--control [--allow-layout]] [--ttl <seconds> | --no-expiry]
                              expose scoped UHP through a private provider endpoint
   uhp proxy                 forward one JSON request from stdin to the selected server
 
 web access:
-  web [--control|--read-only] [--port <port>] [--max-devices <1-8>] [--ticket-ttl <seconds>] [--remember-devices] [--public-url <origin>] [--origin <origin>] [--no-open]
+  web [--control [--allow-layout]|--read-only] [--port <port>] [--max-devices <1-8>] [--ticket-ttl <seconds>] [--remember-devices] [--public-url <origin>] [--origin <origin>] [--no-open]
                              serve the optional loopback browser client (read-only by default)
 
 sessions:
@@ -348,6 +348,9 @@ workspace root and then the home directory.
 or server startup. It starts or reuses the selected session without restarting
 it, binds loopback, and serves the embedded browser application with read-only
 authority by default. Add `--control` for bounded terminal and workspace input.
+With `--control`, `--allow-layout` also lets paired clients create and close
+terminals through `terminal.backend.create` and `terminal.backend.close`; the
+bundled browser does not use them.
 It answers only to its loopback address, to origins given with `--public-url`
 or `--origin` at startup, and to an HTTPS tunnel address pasted into the
 command's terminal. Each pairing link works once and expires after five minutes;
