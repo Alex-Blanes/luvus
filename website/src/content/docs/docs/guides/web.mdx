@@ -58,9 +58,11 @@ same.
 
 ### Let paired clients create and close terminals
 
-Control works on the terminals that already exist. Clients of the bridge
-protocol, such as a mobile app, can also open and close terminals when the
-bridge starts with `--allow-layout`, which requires `--control`:
+Control alone already lets paired clients start automation workers, which can
+open new tabs, panes, or worktrees with an agent, at whatever access level the
+automation asks for. Clients of the bridge protocol, such as a mobile app, can
+also open plain shells and close terminals when the bridge starts with
+`--allow-layout`, which requires `--control`:
 
 ```sh
 luvus web --control --allow-layout
@@ -71,8 +73,11 @@ The bridge then also forwards `terminal.backend.create` and
 absolute local folder, as a new tab of the project with that folder (or a new
 project) or beside an existing terminal; it never runs a command or starts an
 agent. Close ends a terminal and whatever runs in it, such as an agent, only
-while its full runtime identity still matches. The bundled browser client does
-not offer these actions.
+while its full runtime identity still matches. Closing keeps the desktop's
+workspace, tab, and focus, but it cancels a pane search, the scrollback position,
+and any pending mode in the TUI, and it can change the remembered tab of the
+closed terminal's project. The bundled browser client does not offer these
+actions.
 
 Every paired device gains this power, including browsers kept with
 `--remember-devices` and devices that reach the bridge through a public

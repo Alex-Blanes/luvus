@@ -55,8 +55,15 @@ even `null`, and to a `cwd` with control characters or a leading pair of
 slashes or backslashes (UNC or device paths). The owner still requires an
 absolute existing `cwd`, an explicit `placement`, and a boolean `focus`. Close
 requires the full runtime locator: `server_generation`, `terminal_id`, and
-`pane_id`, plus an optional `expected_root`. Scopes and the descriptor do not
-change.
+`pane_id`, plus an optional `expected_root`. Closing keeps the desktop's
+workspace, tab, and focus, but it cancels a pane search, the scrollback
+position, and any pending mode in the TUI, and it can change the remembered tab
+of the closed terminal's project. Scopes and the descriptor do not change.
+
+Even without `--allow-layout`, Control permits `automation.create`,
+`automation.update`, and `automation.run`. An automation worker can open a new
+tab, pane, or worktree and start an agent with the access the automation asks
+for, so treat Control as able to start agents in new terminals.
 
 The descriptor includes:
 
