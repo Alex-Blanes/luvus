@@ -10,6 +10,7 @@ luvus uhp access
 luvus uhp access --control
 luvus uhp access --ttl 7200
 luvus uhp access --control --ttl 3600
+luvus uhp access --control --allow-layout
 luvus uhp access --no-expiry
 luvus uhp access --control --no-expiry
 ```
@@ -61,11 +62,23 @@ The ordinary 1 MiB frame limit still applies. Validation rejects an entire bad
 batch before queueing any prefix; success returns `{"type":"ok","pane":"7"}`
 and means queue admission, not child consumption. `agent.send`, pane raw input,
 agent launch/fork, close, token management, and standalone terminal input
-actions remain forbidden through Access. No request, response, or event shape
-changes are introduced by this permission.
+actions remain forbidden through Access, except the terminal lifecycle that
+`--allow-layout` adds below. No request, response, or event shape changes are
+introduced by this permission.
 
 Control also permits `pane.rename` with the existing `pane` and `name` parameters;
 read-only Access denies it. Rename retains the owner name validation and
 `pane.renamed` event. An empty name clears the pane alias. Effective
 `access.allowed_methods` includes `pane.rename` only for Control endpoints
 whose owner advertises it; the request, response, and event schemas are unchanged.
+
+`--allow-layout`, accepted only with `--control`, adds `terminal.backend.create`
+and `terminal.backend.close` to the effective `access.allowed_methods` when the
+owner advertises them. Create starts only the configured shell: before
+forwarding, the gateway answers `invalid_params` with `dispatch:"not_started"`
+to any `command` key, even `null`, and to a `cwd` with control characters or a
+leading pair of slashes or backslashes (UNC or device paths). The owner still
+requires an absolute existing `cwd`, an explicit `placement`, and a boolean
+`focus`. Close requires the full runtime locator: `server_generation`,
+`terminal_id`, and `pane_id`, plus an optional `expected_root`. Scopes, the
+descriptor, and the request, response, and event schemas are unchanged.

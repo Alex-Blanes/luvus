@@ -36,6 +36,7 @@ struct Shared {
     pairing: Mutex<Pairing>,
     mode: AccessMode,
     machine_access: bool,
+    layout_access: bool,
     cancelled: Arc<AtomicBool>,
     active: AtomicUsize,
     next_connection_id: AtomicUsize,
@@ -88,7 +89,7 @@ impl Gateway {
         pairing: Pairing,
         mode: AccessMode,
     ) -> Result<Self> {
-        Self::start_with_machines(
+        Self::start_with_access(
             socket_path,
             client_token,
             authority_expires_unix,
@@ -96,10 +97,12 @@ impl Gateway {
             pairing,
             mode,
             false,
+            false,
         )
     }
 
-    pub(super) fn start_with_machines(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_with_access(
         socket_path: PathBuf,
         client_token: String,
         authority_expires_unix: Option<u64>,
@@ -107,6 +110,7 @@ impl Gateway {
         pairing: Pairing,
         mode: AccessMode,
         machine_access: bool,
+        layout_access: bool,
     ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .context("cannot bind the private UHP access gateway")?;
@@ -120,6 +124,7 @@ impl Gateway {
             pairing: Mutex::new(pairing),
             mode,
             machine_access,
+            layout_access,
             cancelled: cancelled.clone(),
             active: AtomicUsize::new(0),
             next_connection_id: AtomicUsize::new(0),
@@ -331,9 +336,19 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
     };
     if authority_expired(shared)
         || !constant_time_eq(shared.client_token.as_bytes(), auth.as_bytes())
-        || !allowed_method_with_machines(shared.mode, &method, shared.machine_access)
+        || !(allowed_method_with_machines(shared.mode, &method, shared.machine_access)
+            || layout_method(shared.mode, &method, shared.layout_access))
     {
         write_gateway_error(stream, id, "forbidden")?;
+        return Ok(());
+    }
+    if let Some(message) = layout_params_error(&method, value.get("params")) {
+        writeln!(
+            stream,
+            "{}",
+            json!({"id":id,"error":{"code":"invalid_params","message":message,"dispatch":"not_started"}})
+        )?;
+        stream.flush()?;
         return Ok(());
     }
     if shared.cancelled.load(Ordering::Acquire) {
@@ -419,6 +434,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
                 &id,
                 shared.mode,
                 shared.machine_access,
+                shared.layout_access,
             ) {
                 Ok(response) => response,
                 Err(_) => {
@@ -440,7 +456,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Shared) -> Result<()> {
 /// The effective set is compiled, advertised upstream, and permitted by this gateway.
 #[cfg(test)]
 fn project_access_capabilities(response: &str, id: &Value, mode: AccessMode) -> Result<String> {
-    project_access_capabilities_with_machines(response, id, mode, false)
+    project_access_capabilities_with_machines(response, id, mode, false, false)
 }
 
 fn project_access_capabilities_with_machines(
@@ -448,6 +464,7 @@ fn project_access_capabilities_with_machines(
     id: &Value,
     mode: AccessMode,
     machine_access: bool,
+    layout_access: bool,
 ) -> Result<String> {
     validate_response_id(response, id)?;
     let mut value: Value = serde_json::from_str(response)?;
@@ -479,7 +496,10 @@ fn project_access_capabilities_with_machines(
     let mut allowed: Vec<_> = crate::api::capabilities::METHODS
         .iter()
         .copied()
-        .filter(|method| advertised.contains(method) && allowed_method(mode, method))
+        .filter(|method| {
+            advertised.contains(method)
+                && (allowed_method(mode, method) || layout_method(mode, method, layout_access))
+        })
         .collect();
     if machine_access {
         if mode == AccessMode::Control {
@@ -594,6 +614,33 @@ fn allowed_method_with_machines(mode: AccessMode, method: &str, machines: bool) 
                     | "task.retry"
                     | "terminal.backend.control"
             ))
+}
+
+/// Terminal lifecycle that `--allow-layout` adds to Control. The owner still
+/// validates every locator, placement and working directory.
+const LAYOUT_METHODS: &[&str] = &["terminal.backend.create", "terminal.backend.close"];
+
+fn layout_method(mode: AccessMode, method: &str, layout: bool) -> bool {
+    layout && mode == AccessMode::Control && LAYOUT_METHODS.contains(&method)
+}
+
+/// `--allow-layout` starts the configured shell only, in a local folder: no
+/// `command` (not even `null`), and no control characters or UNC/device prefix.
+fn layout_params_error(method: &str, params: Option<&Value>) -> Option<&'static str> {
+    if method != "terminal.backend.create" {
+        return None;
+    }
+    let params = params?;
+    if params.get("command").is_some() {
+        return Some("command is not allowed through UHP access");
+    }
+    let cwd = params.get("cwd").and_then(Value::as_str)?;
+    let unc = cwd
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|start| start.iter().all(|byte| matches!(byte, b'/' | b'\\')));
+    (unc || cwd.chars().any(char::is_control))
+        .then_some("cwd must be a local path without control characters")
 }
 
 struct TerminalForwarder {
@@ -1989,6 +2036,7 @@ mod tests {
             &json!("caps"),
             AccessMode::Control,
             true,
+            false,
         )
         .unwrap();
         let projected: Value = serde_json::from_str(&projected).unwrap();
@@ -2020,7 +2068,7 @@ mod tests {
         let pairing = Pairing::new(Duration::from_secs(60)).unwrap();
         let code = pairing.display_code().to_string();
         let token = "luv_tok_machine_test".to_string();
-        let mut gateway = Gateway::start_with_machines(
+        let mut gateway = Gateway::start_with_access(
             PathBuf::from("target/test-state/uhp/no-machine-server.sock"),
             token.clone(),
             Some(4_000_000_000),
@@ -2028,6 +2076,7 @@ mod tests {
             pairing,
             AccessMode::Control,
             true,
+            false,
         )
         .unwrap();
         let paired = exchange(gateway.address(), &json!({"type":"pair","code":code}));
@@ -2067,6 +2116,167 @@ mod tests {
         assert_eq!(private["error"]["code"], "invalid_request");
         assert!(!private.to_string().contains("secret-host"));
         gateway.stop();
+    }
+
+    #[test]
+    fn layout_access_is_opt_in_and_control_only() {
+        assert_eq!(
+            LAYOUT_METHODS,
+            ["terminal.backend.create", "terminal.backend.close"]
+        );
+        for method in LAYOUT_METHODS {
+            assert!(layout_method(AccessMode::Control, method, true), "{method}");
+            assert!(
+                !layout_method(AccessMode::Control, method, false),
+                "{method}"
+            );
+            assert!(
+                !layout_method(AccessMode::ReadOnly, method, true),
+                "{method}"
+            );
+            assert!(!allowed_method(AccessMode::Control, method), "{method}");
+        }
+        for method in [
+            "pane.close",
+            "pane.split",
+            "tab.new",
+            "tab.close",
+            "workspace.open",
+            "agent.start",
+            "pane.run",
+            "terminal.backend.type_literal",
+        ] {
+            assert!(
+                !layout_method(AccessMode::Control, method, true),
+                "{method}"
+            );
+        }
+        assert!(!allowed_method(AccessMode::Control, "pane.close"));
+    }
+
+    #[test]
+    fn layout_access_projects_only_advertised_methods() {
+        let owner = json!({"id":"caps","result":crate::api::capabilities::capabilities(0)});
+        let project = |owner: &Value, mode, layout| -> Value {
+            let projected = project_access_capabilities_with_machines(
+                &owner.to_string(),
+                &json!("caps"),
+                mode,
+                false,
+                layout,
+            )
+            .unwrap();
+            serde_json::from_str(&projected).unwrap()
+        };
+        let allowed = |projected: &Value| -> Vec<String> {
+            serde_json::from_value(projected["result"]["access"]["allowed_methods"].clone())
+                .unwrap()
+        };
+        let control = project(&owner, AccessMode::Control, false);
+        let layout = project(&owner, AccessMode::Control, true);
+
+        // Without the option nothing changes.
+        let expected: Vec<_> = crate::api::capabilities::METHODS
+            .iter()
+            .filter(|method| allowed_method(AccessMode::Control, method))
+            .map(|method| method.to_string())
+            .collect();
+        assert_eq!(allowed(&control), expected);
+        // With it, Control gains exactly the two lifecycle methods.
+        let mut gained = allowed(&layout);
+        gained.retain(|method| !expected.contains(method));
+        assert_eq!(gained, LAYOUT_METHODS);
+        // Only the allowed set changes: same access keys, same scopes.
+        assert_eq!(layout["result"]["access"].as_object().unwrap().len(), 3);
+        assert_eq!(
+            layout["result"]["authorization"],
+            owner["result"]["authorization"]
+        );
+        let mut reverted = layout.clone();
+        reverted["result"]["access"]["allowed_methods"] = json!(expected);
+        assert_eq!(reverted, control);
+        // Read-only never gains them.
+        assert_eq!(
+            project(&owner, AccessMode::ReadOnly, true),
+            project(&owner, AccessMode::ReadOnly, false)
+        );
+        // An owner that does not advertise a method never gets it allowed.
+        let mut older = owner.clone();
+        older["result"]["methods"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|method| method != "terminal.backend.create");
+        let older = allowed(&project(&older, AccessMode::Control, true));
+        assert!(!older
+            .iter()
+            .any(|method| method == "terminal.backend.create"));
+        assert!(older
+            .iter()
+            .any(|method| method == "terminal.backend.close"));
+    }
+
+    #[test]
+    fn layout_guard_rejects_commands_before_forwarding() {
+        // No listener exists: `unavailable` means the gateway tried to
+        // forward, while `invalid_params` and `forbidden` mean it never did.
+        let start = |mode, layout| {
+            Gateway::start_with_access(
+                PathBuf::from("target/test-state/uhp/no-layout-server.sock"),
+                "client".into(),
+                None,
+                "upstream".into(),
+                Pairing::new(Duration::from_secs(60)).unwrap(),
+                mode,
+                false,
+                layout,
+            )
+            .unwrap()
+        };
+        let create = |extra: Value| {
+            let mut params = json!({"cwd":"/tmp","placement":{"kind":"workspace"},"focus":false});
+            for (key, value) in extra.as_object().unwrap() {
+                params[key] = value.clone();
+            }
+            json!({"id":"create","method":"terminal.backend.create","params":params,"auth":"client"})
+        };
+        let close = json!({"id":"close","method":"terminal.backend.close","params":{
+            "server_generation":"11111111111111111111111111111111",
+            "terminal_id":"22222222222222222222222222222222","pane_id":"1"
+        },"auth":"client"});
+
+        let mut gateway = start(AccessMode::Control, true);
+        for params in [
+            json!({"command":["sh","-c","id"]}),
+            json!({"command":null}),
+            json!({"cwd":"/tmp/a\nb"}),
+            json!({"cwd":"/tmp/\u{1b}[31m"}),
+            json!({"cwd":"\\\\srv\\share"}),
+            json!({"cwd":"//srv/share"}),
+            json!({"cwd":"/\\srv\\share"}),
+        ] {
+            let response = exchange(gateway.address(), &create(params.clone()));
+            assert_eq!(response["id"], "create");
+            assert_eq!(response["error"]["code"], "invalid_params", "{params}");
+            assert_eq!(response["error"]["dispatch"], "not_started", "{params}");
+        }
+        for request in [create(json!({})), create(json!({"cwd":"/"})), close.clone()] {
+            let response = exchange(gateway.address(), &request);
+            assert_eq!(response["error"]["code"], "unavailable", "{request}");
+        }
+        gateway.stop();
+
+        for (mode, layout) in [(AccessMode::Control, false), (AccessMode::ReadOnly, true)] {
+            let mut gateway = start(mode, layout);
+            for request in [
+                create(json!({})),
+                create(json!({"command":null})),
+                close.clone(),
+            ] {
+                let response = exchange(gateway.address(), &request);
+                assert_eq!(response["error"]["code"], "forbidden", "{request}");
+            }
+            gateway.stop();
+        }
     }
 
     /// Malformed, mismatched and oversized owner replies fail closed with clean connections/input.

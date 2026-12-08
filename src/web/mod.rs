@@ -41,6 +41,7 @@ uses it.
 
 Options:
   --control             allow bounded terminal and workspace control
+  --allow-layout        with --control, let paired clients create and close terminals
   --read-only           explicitly select the default read-only authority
   --port <port>         loopback port (default: 4174; 0 selects a free port)
   --max-devices <1-8>   authorized browser devices (default: 2)
@@ -85,7 +86,7 @@ pub(crate) fn run_cli(args: &[String]) -> Result<i32> {
 
 async fn run(session: String, options: Options) -> Result<()> {
     let uhp = Arc::new(
-        UhpAccess::start(session.clone(), options.control)
+        UhpAccess::start(session.clone(), options.control, options.allow_layout)
             .map_err(anyhow::Error::msg)
             .context("could not establish scoped web authority")?,
     );
@@ -426,6 +427,7 @@ fn launcher_html(url: &str) -> String {
 
 struct Options {
     control: bool,
+    allow_layout: bool,
     port: u16,
     max_devices: usize,
     ticket_seconds: Option<u64>,
@@ -438,6 +440,7 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> Result<Option<Self>, String> {
         let mut control = false;
+        let mut allow_layout = false;
         let mut read_only = false;
         let mut port = 4174;
         let mut max_devices = 2;
@@ -451,6 +454,7 @@ impl Options {
             match args[index].as_str() {
                 "--help" | "-h" => return Ok(None),
                 "--control" => control = true,
+                "--allow-layout" => allow_layout = true,
                 "--read-only" => read_only = true,
                 "--no-open" => no_open = true,
                 "--remember-devices" => remember_devices = true,
@@ -505,10 +509,14 @@ impl Options {
         if control && read_only {
             return Err("--control and --read-only cannot be used together".to_string());
         }
+        if allow_layout && !control {
+            return Err("--allow-layout requires --control".to_string());
+        }
         origins.sort();
         origins.dedup();
         Ok(Some(Self {
             control,
+            allow_layout,
             port,
             max_devices,
             ticket_seconds,
@@ -610,6 +618,7 @@ mod tests {
     fn options_are_read_only_and_loopback_by_default() {
         let options = Options::parse(&[]).unwrap().unwrap();
         assert!(!options.control);
+        assert!(!options.allow_layout);
         assert_eq!(options.port, 4174);
         assert_eq!(options.max_devices, 2);
         assert!(options.origins.is_empty());
@@ -677,6 +686,17 @@ mod tests {
         assert_eq!(options.public_url.as_deref(), Some("https://phone.example"));
         assert!(options.no_open);
         assert!(Options::parse(&strings(&["--control", "--read-only"])).is_err());
+        let layout = Options::parse(&strings(&["--control", "--allow-layout"]))
+            .unwrap()
+            .unwrap();
+        assert!(layout.control && layout.allow_layout);
+        for args in [&["--allow-layout"][..], &["--read-only", "--allow-layout"]] {
+            assert_eq!(
+                Options::parse(&strings(args)).err().as_deref(),
+                Some("--allow-layout requires --control"),
+                "{args:?}"
+            );
+        }
         assert!(Options::parse(&strings(&["--max-devices", "9"])).is_err());
         assert!(Options::parse(&strings(&["--public-url", "http://phone.example"])).is_err());
         assert!(Options::parse(&strings(&["--origin", "https://phone.example/path"])).is_err());

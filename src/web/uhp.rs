@@ -86,6 +86,7 @@ struct Inner {
     allowed: HashSet<String>,
     session: String,
     control: bool,
+    layout: bool,
 }
 
 #[derive(Deserialize)]
@@ -120,9 +121,9 @@ struct Pairing {
 }
 
 impl UhpAccess {
-    pub fn start(session: String, control: bool) -> Result<Self, UhpError> {
+    pub fn start(session: String, control: bool, layout: bool) -> Result<Self, UhpError> {
         Ok(Self {
-            inner: Mutex::new(start_child(session, control)?),
+            inner: Mutex::new(start_child(session, control, layout)?),
             switching: tokio::sync::Mutex::new(()),
             lost: tokio::sync::Notify::new(),
         })
@@ -165,13 +166,14 @@ impl UhpAccess {
     /// came from a request that used a helper already replaced.
     async fn recover(&self) -> Result<(), UhpError> {
         let _switch = self.switching.lock().await;
-        let (session, control, port, token, running) = {
+        let (session, control, layout, port, token, running) = {
             let mut inner = self.inner.lock().expect("web UHP state poisoned");
             let running = matches!(inner.child.try_wait(), Ok(None));
             let token = inner.token.clone();
             (
                 inner.session.clone(),
                 inner.control,
+                inner.layout,
                 inner.port,
                 token,
                 running,
@@ -190,7 +192,7 @@ impl UhpAccess {
             if healthy {
                 return Ok(None);
             }
-            start_child(session, control).map(Some)
+            start_child(session, control, layout).map(Some)
         })
         .await
         .map_err(|error| UhpError::unavailable(error.to_string()))??;
@@ -336,7 +338,10 @@ impl UhpAccess {
             .into_iter()
             .find(|session| session.name == name)
             .ok_or_else(|| UhpError::coded("not_found", "Unknown Luvus session"))?;
-        let control = self.inner.lock().expect("web UHP state poisoned").control;
+        let (control, layout) = {
+            let inner = self.inner.lock().expect("web UHP state poisoned");
+            (inner.control, inner.layout)
+        };
         if !target.running {
             if !control {
                 return Err(UhpError::coded(
@@ -370,7 +375,7 @@ impl UhpAccess {
         }
         let access = Arc::clone(self);
         let next_name = name.clone();
-        let next = tokio::task::spawn_blocking(move || start_child(next_name, control))
+        let next = tokio::task::spawn_blocking(move || start_child(next_name, control, layout))
             .await
             .map_err(|error| UhpError::unavailable(error.to_string()))??;
         let mut inner = access.inner.lock().expect("web UHP state poisoned");
@@ -393,13 +398,14 @@ impl Drop for Inner {
     }
 }
 
-fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
+fn start_child(session: String, control: bool, layout: bool) -> Result<Inner, UhpError> {
     let executable = std::env::current_exe()
         .map_err(|error| UhpError::unavailable(format!("cannot locate luvus: {error}")))?;
     let mut command = Command::new(executable);
     command
         .args(["--session", &session, "uhp", "access"])
         .args(control.then_some("--control"))
+        .args(layout.then_some("--allow-layout"))
         .arg("--no-expiry")
         .env_remove("LUVUS_SOCKET_PATH")
         .env_remove("LUVUS_SESSION")
@@ -474,6 +480,7 @@ fn start_child(session: String, control: bool) -> Result<Inner, UhpError> {
             allowed,
             session,
             control,
+            layout,
         }),
         Err(error) => {
             terminate(&mut child);

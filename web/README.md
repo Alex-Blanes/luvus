@@ -17,6 +17,9 @@ luvus web
 # Interactive terminal and workspace control
 luvus web --control
 
+# Also let paired clients, such as a mobile app, create and close terminals
+luvus web --control --allow-layout
+
 # Target one named session
 luvus --session project web --control
 ```
