@@ -190,7 +190,16 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
         let text_w = (w - CLOSE) as usize;
         let label = center(&truncate(&labels[i], text_w.saturating_sub(2)), text_w);
         let rect = Rect::new(x, area.y, w, 1);
-        let style = if i == active {
+        // A tab with an agent waiting on a permission prompt is painted in the
+        // blocked colour, active or not, so it stands out among numbered tabs.
+        let blocked = ws.tabs[i]
+            .layout
+            .leaves()
+            .into_iter()
+            .any(|id| pane_state(app, id) == State::Blocked);
+        let style = if blocked {
+            Style::new().fg(t.crust).bg(t.coral).bold()
+        } else if i == active {
             Style::new().fg(t.crust).bg(t.accent).bold()
         } else {
             // Inactive tab: same as the pane background.
@@ -206,10 +215,7 @@ pub(super) fn draw_tabbar(f: &mut RenderTarget, area: Rect, app: &mut App, t: &T
         if i == active {
             // The active tab keeps its `✕` close button in the reserved columns.
             let close = Rect::new(x + w - CLOSE, area.y, CLOSE, 1);
-            f.render_widget(
-                Paragraph::new(Span::styled("✕ ", Style::new().fg(t.crust).bg(t.accent))),
-                close,
-            );
+            f.render_widget(Paragraph::new(Span::styled("✕ ", style.not_bold())), close);
             close_rects.push((i, close));
         }
         tab_rects.push((i, rect));
@@ -342,6 +348,32 @@ mod width_tests {
             .find(|(n, _)| *n == i)
             .map(|(_, r)| *r)
             .unwrap_or_else(|| panic!("tab {i} was not drawn"))
+    }
+
+    /// A tab whose agent waits on a permission prompt is painted in the blocked
+    /// colour, so it can be picked out among plain numbered tabs.
+    #[test]
+    fn a_tab_with_a_blocked_agent_is_painted_in_the_blocked_colour() {
+        let _env = crate::persist::test_env("tab-blocked");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(160, 40, tx).unwrap();
+        let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+
+        app.run_cmd(crate::app::Cmd::NewTab);
+        app.run_cmd(crate::app::Cmd::NewTab);
+        let id = app.workspaces[0].tabs[1].layout.leaves()[0];
+        let mut status = crate::app::PaneStatus::new("claude".to_string());
+        status.state = crate::ui::theme::State::Blocked;
+        app.status.insert(id, status);
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+
+        let coral = app.theme.coral;
+        let bg = |i: usize| {
+            let r = rect_of(&app, i);
+            term.backend().buffer().cell((r.x, r.y)).unwrap().bg
+        };
+        assert_eq!(bg(1), coral, "the blocked tab is red");
+        assert_ne!(bg(0), coral, "a quiet tab is not");
     }
 
     /// The point of variable-width tabs: a long name is shown *whole* instead of

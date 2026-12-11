@@ -2035,7 +2035,7 @@ impl PaneStatus {
         presentation_changed
     }
 
-    fn new(agent: String) -> Self {
+    pub(crate) fn new(agent: String) -> Self {
         PaneStatus {
             state: State::Idle,
             agent,
