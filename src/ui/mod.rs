@@ -280,6 +280,7 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     let ws_rects = std::mem::take(&mut app.ws_rects);
     let git_section_rects = std::mem::take(&mut app.git_section_rects);
     let agents_filter_rects = std::mem::take(&mut app.agents_filter_rects);
+    let ws_drawer_rects = std::mem::take(&mut app.ws_drawer_rects);
     let agents_elsewhere_rect = app.agents_elsewhere_rect;
     let agent_rects = std::mem::take(&mut app.agent_rects);
     let automation_rects = std::mem::take(&mut app.automation_rects);
@@ -438,6 +439,7 @@ pub(crate) fn render_projection(f: &mut RenderTarget, app: &mut App) -> ClientPr
     app.ws_rects = ws_rects;
     app.git_section_rects = git_section_rects;
     app.agents_filter_rects = agents_filter_rects;
+    app.ws_drawer_rects = ws_drawer_rects;
     app.agents_elsewhere_rect = agents_elsewhere_rect;
     app.agent_rects = agent_rects;
     app.automation_rects = automation_rects;
@@ -672,6 +674,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
         app.tab_close_rects.clear();
         app.ws_rects.clear();
         app.agents_filter_rects.clear();
+        app.ws_drawer_rects.clear();
         app.agents_elsewhere_rect = None;
         app.agent_rects.clear();
         app.automation_rects.clear();
@@ -828,6 +831,7 @@ fn render_into_mode(f: &mut RenderTarget, app: &mut App, resize_panes: bool) {
     app.dock_dividers.clear();
     app.dock_slots_geom.clear();
     app.agents_filter_rects.clear();
+    app.ws_drawer_rects.clear();
     app.agents_elsewhere_rect = None;
     app.module_dock_rects.clear();
     // The FILES dock's geometry must be zeroed here too, or its row rects go stale

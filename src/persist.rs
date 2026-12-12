@@ -29,6 +29,17 @@ pub struct SessionSnapshot {
     /// opening must not resurrect them; an explicit open removes the entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed_workspace_paths: Vec<PathBuf>,
+    /// Pinned workspaces the user closed, newest first (this fork): the
+    /// WORKSPACES dock's Pinned drawer. Reopening one restores its name and pin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_closed_workspaces: Vec<ClosedWorkspace>,
+}
+
+/// A closed workspace kept in the Pinned drawer: its label and its folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClosedWorkspace {
+    pub name: String,
+    pub cwd: PathBuf,
 }
 
 impl SessionSnapshot {
@@ -1315,6 +1326,7 @@ fn snapshot_layout(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         closed_workspace_paths: app.closed_workspace_paths.clone(),
+        pinned_closed_workspaces: app.pinned_closed_workspaces.clone(),
     }
 }
 
@@ -1327,7 +1339,10 @@ pub fn save(app: &App) -> bool {
 }
 
 fn write_snapshot(snap: &SessionSnapshot, path: &std::path::Path) -> bool {
-    if snap.workspaces.is_empty() && snap.closed_workspace_paths.is_empty() {
+    if snap.workspaces.is_empty()
+        && snap.closed_workspace_paths.is_empty()
+        && snap.pinned_closed_workspaces.is_empty()
+    {
         if let Err(error) = fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 log_persist_failure("persist_clear");
@@ -1478,6 +1493,7 @@ mod workspace_dedupe_tests {
             workspaces: vec![ws(a), ws("/elsewhere"), ws(b)],
             session_titles: Vec::new(),
             closed_workspace_paths: Vec::new(),
+            pinned_closed_workspaces: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);
@@ -1494,6 +1510,7 @@ mod workspace_dedupe_tests {
             workspaces: vec![ws("/a"), ws("/b")],
             session_titles: Vec::new(),
             closed_workspace_paths: Vec::new(),
+            pinned_closed_workspaces: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);
@@ -1568,6 +1585,7 @@ mod diff_snap_schema_tests {
         }))
         .unwrap();
         assert!(snapshot.closed_workspace_paths.is_empty());
+        assert!(snapshot.pinned_closed_workspaces.is_empty());
     }
 
     #[test]

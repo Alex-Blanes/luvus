@@ -3421,6 +3421,10 @@ impl App {
             }
             return;
         }
+        if let Some((h, _)) = self.ws_drawer_rects.iter().find(|(_, rect)| hit(*rect)) {
+            self.click_ws_drawer(h.clone());
+            return;
+        }
         if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = (*i).min(self.workspaces.len().saturating_sub(1));
             self.sidebar_focus = None;

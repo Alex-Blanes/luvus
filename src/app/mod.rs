@@ -54,6 +54,8 @@ mod search;
 pub(crate) mod session_menu;
 mod settings;
 mod switcher;
+mod ws_drawers;
+pub use ws_drawers::{WsDrawer, WsDrawerHit};
 
 #[cfg(test)]
 pub(crate) use search::PaneSearchOwner;
@@ -2697,6 +2699,8 @@ pub struct App {
     /// Bounded per-session roots the user explicitly removed. The launch-CWD
     /// attach path consults this before automatically creating a workspace.
     pub(crate) closed_workspace_paths: Vec<PathBuf>,
+    /// Closed pinned workspaces, newest first: the WORKSPACES Pinned drawer.
+    pub(crate) pinned_closed_workspaces: Vec<persist::ClosedWorkspace>,
     pub theme: Theme,
     /// Appearance reported to programs running inside panes.
     pane_appearance: crate::terminal::appearance::PaneAppearance,
@@ -3399,6 +3403,8 @@ pub struct App {
     pub git_section_rects: Vec<(crate::git::Section, Rect)>,
     /// The All/Active filter toggle in the AGENTS header (`bool` = active_only).
     pub agents_filter_rects: Vec<(bool, Rect)>,
+    /// Clickable cells of the WORKSPACES Pinned/History drawers (this fork).
+    pub ws_drawer_rects: Vec<(WsDrawerHit, Rect)>,
     /// The "blocked in other workspaces" overflow line, paired with the first
     /// hidden blocked pane so clicking jumps to an agent the view actually hid.
     pub agents_elsewhere_rect: Option<(PaneId, Rect)>,
@@ -3601,6 +3607,7 @@ impl App {
             }],
             active_ws: 0,
             closed_workspace_paths: Vec::new(),
+            pinned_closed_workspaces: Vec::new(),
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -3902,6 +3909,7 @@ impl App {
             ws_rects: Vec::new(),
             git_section_rects: Vec::new(),
             agents_filter_rects: Vec::new(),
+            ws_drawer_rects: Vec::new(),
             agents_elsewhere_rect: None,
             agent_rects: Vec::new(),
             automation_rects: Vec::new(),
@@ -4327,6 +4335,7 @@ impl App {
             .into_iter()
             .take(MAX_CLOSED_WORKSPACE_PATHS)
             .collect();
+        let pinned_closed_workspaces = snap.pinned_closed_workspaces;
         let backend_server_generation = crate::terminal::backend::random_id().ok()?;
         let backend_terminal_index = panes
             .iter()
@@ -4370,6 +4379,7 @@ impl App {
             workspaces,
             active_ws,
             closed_workspace_paths,
+            pinned_closed_workspaces,
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -4671,6 +4681,7 @@ impl App {
             ws_rects: Vec::new(),
             git_section_rects: Vec::new(),
             agents_filter_rects: Vec::new(),
+            ws_drawer_rects: Vec::new(),
             agents_elsewhere_rect: None,
             agent_rects: Vec::new(),
             automation_rects: Vec::new(),
@@ -4797,7 +4808,12 @@ impl App {
     /// Fold or unfold a dock and persist the choice (this fork). The saved list
     /// is sorted so an unchanged fold never rewrites the config.
     pub fn toggle_dock_fold(&mut self, kind: &DockKind) {
-        let id = kind.id().to_string();
+        self.toggle_fold_id(kind.id());
+    }
+
+    /// Fold state shared by docks and the WORKSPACES drawers (`collapsed_docks`).
+    pub(crate) fn toggle_fold_id(&mut self, id: &str) {
+        let id = id.to_string();
         if !self.collapsed_docks.remove(&id) {
             self.collapsed_docks.insert(id);
         }
@@ -6215,16 +6231,20 @@ impl App {
         };
         self.forget_closed_workspace_path(&cwd);
         self.forget_closed_workspace_path(&opened_cwd);
+        let kept = self
+            .take_pinned_closed(&cwd)
+            .or_else(|| self.take_pinned_closed(&opened_cwd));
+        let pinned = kept.is_some();
         self.workspaces.push(Workspace {
             id: crate::ids::public_id("workspace"),
-            name,
+            name: kept.map_or(name, |k| k.name),
             worktree: pending_probe
                 .map(|(membership, _)| membership)
                 .unwrap_or_else(|| worktree_membership(&cwd)),
             cwd: opened_cwd,
             branch,
             git_ahead_behind: None,
-            pinned: false,
+            pinned,
             tabs: vec![Tab::panes(TileLayout::new(id))],
             active_tab: 0,
         });
@@ -10275,7 +10295,10 @@ impl App {
                 );
             }
             self.clear_workspace_transients(&closed_workspace_id);
-            self.workspaces.remove(self.active_ws);
+            let closed = self.workspaces.remove(self.active_ws);
+            if closed.pinned {
+                self.keep_pinned_closed(closed.name, closed_root.clone());
+            }
             self.remember_closed_workspace_path(closed_root);
             removed = true;
         }
@@ -10342,9 +10365,12 @@ impl App {
             self.release_leaf_ownership(id);
         }
         self.clear_workspace_transients(&closed_workspace_id);
-        self.workspaces.remove(index);
+        let closed = self.workspaces.remove(index);
         self.session_dirty = true;
         if suppress_reopen {
+            if closed.pinned {
+                self.keep_pinned_closed(closed.name, closed_root.clone());
+            }
             self.remember_closed_workspace_path(closed_root);
         }
         self.repair_active_workspace_after_removal(index);
