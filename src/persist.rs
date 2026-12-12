@@ -33,6 +33,10 @@ pub struct SessionSnapshot {
     /// WORKSPACES dock's Pinned drawer. Reopening one restores its name and pin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_closed_workspaces: Vec<ClosedWorkspace>,
+    /// Closed roots hidden from the History drawer (this fork). They stay in
+    /// `closed_workspace_paths`, so attach still won't reopen them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_history_paths: Vec<PathBuf>,
 }
 
 /// A closed workspace kept in the Pinned drawer: its label and its folder.
@@ -1327,6 +1331,7 @@ fn snapshot_layout(
             .collect(),
         closed_workspace_paths: app.closed_workspace_paths.clone(),
         pinned_closed_workspaces: app.pinned_closed_workspaces.clone(),
+        hidden_history_paths: app.hidden_history_paths.clone(),
     }
 }
 
@@ -1494,6 +1499,7 @@ mod workspace_dedupe_tests {
             session_titles: Vec::new(),
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
+            hidden_history_paths: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);
@@ -1511,6 +1517,7 @@ mod workspace_dedupe_tests {
             session_titles: Vec::new(),
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
+            hidden_history_paths: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);

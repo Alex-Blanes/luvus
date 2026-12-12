@@ -2701,6 +2701,8 @@ pub struct App {
     pub(crate) closed_workspace_paths: Vec<PathBuf>,
     /// Closed pinned workspaces, newest first: the WORKSPACES Pinned drawer.
     pub(crate) pinned_closed_workspaces: Vec<persist::ClosedWorkspace>,
+    /// Closed roots the user hid from the History drawer (still closed).
+    pub(crate) hidden_history_paths: Vec<PathBuf>,
     pub theme: Theme,
     /// Appearance reported to programs running inside panes.
     pane_appearance: crate::terminal::appearance::PaneAppearance,
@@ -3608,6 +3610,7 @@ impl App {
             active_ws: 0,
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
+            hidden_history_paths: Vec::new(),
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -4336,6 +4339,7 @@ impl App {
             .take(MAX_CLOSED_WORKSPACE_PATHS)
             .collect();
         let pinned_closed_workspaces = snap.pinned_closed_workspaces;
+        let hidden_history_paths = snap.hidden_history_paths;
         let backend_server_generation = crate::terminal::backend::random_id().ok()?;
         let backend_terminal_index = panes
             .iter()
@@ -4380,6 +4384,7 @@ impl App {
             active_ws,
             closed_workspace_paths,
             pinned_closed_workspaces,
+            hidden_history_paths,
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -6231,6 +6236,8 @@ impl App {
         };
         self.forget_closed_workspace_path(&cwd);
         self.forget_closed_workspace_path(&opened_cwd);
+        self.unhide_from_history(&cwd);
+        self.unhide_from_history(&opened_cwd);
         let kept = self
             .take_pinned_closed(&cwd)
             .or_else(|| self.take_pinned_closed(&opened_cwd));

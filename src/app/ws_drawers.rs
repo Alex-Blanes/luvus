@@ -24,10 +24,11 @@ impl WsDrawer {
     pub(crate) const ALL: [WsDrawer; 2] = [WsDrawer::Pinned, WsDrawer::History];
 
     /// Its key in `config.collapsed_docks`, beside the docks' own fold state.
+    /// History starts folded, so its key records the opposite: unfolded.
     pub(crate) fn fold_id(self) -> &'static str {
         match self {
             WsDrawer::Pinned => "workspaces.pinned",
-            WsDrawer::History => "workspaces.history",
+            WsDrawer::History => "workspaces.history.open",
         }
     }
 }
@@ -54,7 +55,7 @@ impl App {
                 .closed_workspace_paths
                 .iter()
                 .rev()
-                .filter(|p| !self.is_pinned_closed(p))
+                .filter(|p| !self.is_pinned_closed(p) && !self.is_hidden_from_history(p))
                 .take(WS_HISTORY_MAX)
                 .map(|p| (ws_name(p), p.clone()))
                 .collect(),
@@ -62,7 +63,20 @@ impl App {
     }
 
     pub(crate) fn ws_drawer_folded(&self, drawer: WsDrawer) -> bool {
-        self.collapsed_docks.contains(drawer.fold_id())
+        self.collapsed_docks.contains(drawer.fold_id()) != (drawer == WsDrawer::History)
+    }
+
+    fn is_hidden_from_history(&self, path: &Path) -> bool {
+        self.hidden_history_paths.iter().any(|h| same_path(h, path))
+    }
+
+    /// A reopened folder shows up in History again the next time it closes.
+    pub(super) fn unhide_from_history(&mut self, path: &Path) {
+        let before = self.hidden_history_paths.len();
+        self.hidden_history_paths.retain(|h| !same_path(h, path));
+        if self.hidden_history_paths.len() != before {
+            self.session_dirty = true;
+        }
     }
 
     fn is_pinned_closed(&self, path: &Path) -> bool {
@@ -86,12 +100,18 @@ impl App {
             WsDrawerHit::Remove(WsDrawer::Pinned, path) => {
                 self.pinned_closed_workspaces
                     .retain(|w| !same_path(&w.cwd, &path));
+                self.unhide_from_history(&path);
                 self.session_dirty = true;
                 self.persist_session_now = true;
             }
-            // Forgetting it also lets an attach from that folder open it again.
+            // Only hides the row: `closed_workspace_paths` keeps it, so an
+            // attach from that folder still won't reopen it on its own.
             WsDrawerHit::Remove(WsDrawer::History, path) => {
-                self.forget_closed_workspace_path(&path);
+                let closed = &self.closed_workspace_paths;
+                self.hidden_history_paths
+                    .retain(|h| closed.iter().any(|c| same_path(c, h)));
+                self.hidden_history_paths.push(path);
+                self.session_dirty = true;
                 self.persist_session_now = true;
             }
         }
@@ -176,6 +196,30 @@ mod tests {
         assert_eq!(app.ws_drawer_rows(WsDrawer::History).len(), 1);
         app.click_ws_drawer(WsDrawerHit::Remove(WsDrawer::History, a.clone()));
         assert!(app.ws_drawer_rows(WsDrawer::History).is_empty());
+        assert!(
+            app.automatic_workspace_open_is_suppressed(&a),
+            "hiding a History row keeps the closed-on-purpose record"
+        );
+
+        // Reopened and closed again, it is back in History.
+        app.click_ws_drawer(WsDrawerHit::Open(a.clone()));
+        let ia = app.workspaces.iter().position(|w| w.cwd == a).unwrap();
+        app.close_workspace(ia);
+        assert_eq!(app.ws_drawer_rows(WsDrawer::History).len(), 1);
+    }
+
+    #[test]
+    fn history_starts_folded_and_pinned_open() {
+        let _env = crate::persist::test_env("ws-drawers-fold");
+        let mut app = app();
+        assert!(!app.ws_drawer_folded(WsDrawer::Pinned));
+        assert!(app.ws_drawer_folded(WsDrawer::History));
+        app.click_ws_drawer(WsDrawerHit::Toggle(WsDrawer::History));
+        assert!(!app.ws_drawer_folded(WsDrawer::History));
+        assert!(app
+            .config
+            .collapsed_docks
+            .contains(&WsDrawer::History.fold_id().to_string()));
     }
 
     #[test]
@@ -198,6 +242,7 @@ mod tests {
         let _env = crate::persist::test_env("ws-drawers-roundtrip");
         let mut app = app();
         app.keep_pinned_closed("keep".into(), PathBuf::from("/keep"));
+        app.hidden_history_paths = vec![PathBuf::from("/gone")];
         let json = serde_json::to_string(&crate::persist::snapshot(&app)).unwrap();
         let snap: crate::persist::SessionSnapshot = serde_json::from_str(&json).unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -206,5 +251,6 @@ mod tests {
             restored.pinned_closed_workspaces,
             app.pinned_closed_workspaces
         );
+        assert_eq!(restored.hidden_history_paths, app.hidden_history_paths);
     }
 }

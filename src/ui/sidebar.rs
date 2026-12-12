@@ -2373,13 +2373,18 @@ mod tests {
             }));
         };
 
+        // Pinned starts open, History folded.
         let buf = draw(&mut app);
         assert!(has(&buf, "▾ Pinned  1"));
         assert!(has(&buf, "★ keeper"));
         assert!(
-            has(&buf, "▾ History  1"),
+            has(&buf, "▸ History  1"),
             "a pinned one is not repeated in History"
         );
+        assert!(!has(&buf, "· old-one"));
+        click_on(&mut app, WsDrawerHit::Toggle(WsDrawer::History));
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ History  1"));
         assert!(has(&buf, "· old-one"));
 
         // ☆ moves a History row into Pinned; History, now empty, disappears.
