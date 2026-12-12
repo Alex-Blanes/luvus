@@ -18,6 +18,9 @@ pub mod settings;
 pub struct Catalog {
     // ── sidebar ──
     pub workspaces: &'static str,
+    /// WORKSPACES drawers of closed workspaces (this fork): pinned, and recent.
+    pub ws_pinned: &'static str,
+    pub ws_history: &'static str,
     /// FILES dock header (docs/38).
     pub files: &'static str,
     /// Touch switcher overlay title (docs/18).
@@ -509,6 +512,8 @@ pub struct Catalog {
 pub static EN: Catalog = Catalog {
     settings: &settings::EN,
     workspaces: "WORKSPACES",
+    ws_pinned: "Pinned",
+    ws_history: "History",
     agents: "AGENTS",
     files: "FILES",
     switch_to: "Switch to",
@@ -972,6 +977,8 @@ pub static EN: Catalog = Catalog {
 static ES: Catalog = Catalog {
     settings: &settings::ES,
     workspaces: "ESPACIOS",
+    ws_pinned: "Fijados",
+    ws_history: "Historial",
     agents: "AGENTES",
     files: "ARCHIVOS",
     switch_to: "Cambiar a",
@@ -1436,6 +1443,8 @@ static ES: Catalog = Catalog {
 static PT: Catalog = Catalog {
     settings: &settings::PT,
     workspaces: "ESPAÇOS",
+    ws_pinned: "Fixados",
+    ws_history: "Histórico",
     agents: "AGENTES",
     files: "ARQUIVOS",
     switch_to: "Ir para",
@@ -1901,6 +1910,8 @@ static PT: Catalog = Catalog {
 static FR: Catalog = Catalog {
     settings: &settings::FR,
     workspaces: "ESPACES",
+    ws_pinned: "Épinglés",
+    ws_history: "Historique",
     agents: "AGENTS",
     files: "FICHIERS",
     switch_to: "Aller à",
@@ -2365,6 +2376,8 @@ static FR: Catalog = Catalog {
 static DE: Catalog = Catalog {
     settings: &settings::DE,
     workspaces: "BEREICHE",
+    ws_pinned: "Angeheftet",
+    ws_history: "Verlauf",
     agents: "AGENTEN",
     files: "DATEIEN",
     switch_to: "Wechseln zu",
@@ -2829,6 +2842,8 @@ static DE: Catalog = Catalog {
 static ID: Catalog = Catalog {
     settings: &settings::ID,
     workspaces: "RUANG KERJA",
+    ws_pinned: "Disematkan",
+    ws_history: "Riwayat",
     agents: "AGEN",
     files: "BERKAS",
     switch_to: "Beralih ke",
@@ -3292,6 +3307,8 @@ static ID: Catalog = Catalog {
 static ZH: Catalog = Catalog {
     settings: &settings::ZH,
     workspaces: "工作区",
+    ws_pinned: "已固定",
+    ws_history: "历史",
     agents: "代理",
     files: "文件",
     switch_to: "切换到",
@@ -3755,6 +3772,8 @@ static ZH: Catalog = Catalog {
 static JA: Catalog = Catalog {
     settings: &settings::JA,
     workspaces: "ワークスペース",
+    ws_pinned: "固定",
+    ws_history: "履歴",
     agents: "エージェント",
     files: "ファイル",
     switch_to: "切り替え",
@@ -4229,6 +4248,8 @@ static KO: Catalog = Catalog {
     update_install_failed: "업데이트를 설치할 수 없습니다:",
     upstream_available: "아직 병합되지 않은 업스트림 릴리스:",
     workspaces: "작업 공간",
+    ws_pinned: "고정됨",
+    ws_history: "기록",
     agents: "에이전트",
     files: "파일",
     switch_to: "전환",

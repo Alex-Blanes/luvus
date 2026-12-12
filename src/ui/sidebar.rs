@@ -5,7 +5,7 @@
 //! single-purpose left sidebar.
 
 use super::*;
-use crate::app::{BarDrag, SidebarBar, SidebarListFocus};
+use crate::app::{BarDrag, SidebarBar, SidebarListFocus, WsDrawer, WsDrawerHit};
 
 fn attention(s: State) -> u8 {
     match s {
@@ -249,7 +249,12 @@ fn dock_content_rows(app: &App, kind: &DockKind) -> Option<u16> {
             let rows = u16::try_from(items)
                 .unwrap_or(u16::MAX)
                 .saturating_mul(stride);
-            Some(DOCK_HEADER_ROWS.saturating_add(rows))
+            let drawers = ws_drawer_rows_needed(&ws_drawers(app), stride);
+            Some(
+                DOCK_HEADER_ROWS
+                    .saturating_add(rows)
+                    .saturating_add(drawers),
+            )
         }
         _ => None,
     }
@@ -585,7 +590,12 @@ fn draw_workspaces_dock(
     } else {
         0
     };
-    let total_capacity = list_capacity(nrows, row_stride);
+    // The Pinned/History drawers sit under the list; they keep their rows but
+    // never squeeze the open workspaces below one row.
+    let drawers = ws_drawers(app);
+    let drawer_rows = ws_drawer_rows_needed(&drawers, row_stride)
+        .min(nrows.saturating_sub(if ntotal > 0 { row_stride } else { 0 }));
+    let total_capacity = list_capacity(nrows - drawer_rows, row_stride);
     let workspace_floor = usize::from(ntotal > 0 && total_capacity > 0);
     let endpoint_capacity = if endpoint_count <= total_capacity.saturating_sub(workspace_floor) {
         endpoint_count
@@ -694,7 +704,139 @@ fn draw_workspaces_dock(
             endpoint_rows,
         ));
     }
+    let drawer_top = workspace_top
+        .saturating_add(workspace_rows)
+        .saturating_add(if endpoint_leading { 0 } else { endpoint_rows });
+    let bottom = drawer_top.saturating_add(drawer_rows).min(area.bottom());
+    draw_ws_drawers(f, area, drawer_top, bottom, row_stride, drawers, app, t);
     (ws_rects, new_ws_rect)
+}
+
+type WsDrawers = Vec<(WsDrawer, Vec<(String, PathBuf)>, bool)>;
+
+/// The WORKSPACES drawers that have rows: each with its rows and whether it is
+/// open. An empty drawer is not drawn at all.
+fn ws_drawers(app: &App) -> WsDrawers {
+    WsDrawer::ALL
+        .into_iter()
+        .filter_map(|d| {
+            let rows = app.ws_drawer_rows(d);
+            (!rows.is_empty()).then(|| (d, rows, !app.ws_drawer_folded(d)))
+        })
+        .collect()
+}
+
+fn ws_drawer_rows_needed(drawers: &WsDrawers, stride: u16) -> u16 {
+    drawers
+        .iter()
+        .map(|(_, rows, open)| {
+            let items = if *open { rows.len() } else { 0 };
+            1 + u16::try_from(items)
+                .unwrap_or(u16::MAX)
+                .saturating_mul(stride)
+        })
+        .fold(0u16, u16::saturating_add)
+}
+
+/// Draw the Pinned/History drawers from `y` down to `bottom`: a fold header
+/// (`▾ Pinned 2`), then one row per closed workspace with its buttons at the
+/// right (`☆` pin, `×` remove). Records every clickable cell.
+#[allow(clippy::too_many_arguments)]
+fn draw_ws_drawers(
+    f: &mut RenderTarget,
+    area: Rect,
+    mut y: u16,
+    bottom: u16,
+    stride: u16,
+    drawers: WsDrawers,
+    app: &mut App,
+    t: &Theme,
+) {
+    let cat = app.catalog;
+    let cx = area.x + 2;
+    let cw = area.width.saturating_sub(3);
+    for (drawer, rows, open) in drawers {
+        if y >= bottom {
+            return;
+        }
+        let (title, chevron) = match (drawer, open) {
+            (WsDrawer::Pinned, o) => (cat.ws_pinned, if o { "▾" } else { "▸" }),
+            (WsDrawer::History, o) => (cat.ws_history, if o { "▾" } else { "▸" }),
+        };
+        f.buffer_mut().set_line(
+            cx,
+            y,
+            &Line::from(vec![
+                Span::styled(format!("{chevron} {title}"), Style::new().fg(t.overlay1)),
+                Span::styled(format!("  {}", rows.len()), Style::new().fg(t.overlay0)),
+            ]),
+            cw,
+        );
+        app.ws_drawer_rects.push((
+            WsDrawerHit::Toggle(drawer),
+            Rect::new(area.x, y, area.width, 1),
+        ));
+        y += 1;
+        if !open {
+            continue;
+        }
+        for (name, cwd) in rows {
+            if y.saturating_add(stride) > bottom {
+                return;
+            }
+            // Room for the buttons at the right; the row text stops before them.
+            let text_w = area.width.saturating_sub(4);
+            super::workspace_row::draw(
+                f.buffer_mut(),
+                Rect::new(area.x, y, text_w, stride),
+                super::workspace_row::WorkspaceRow {
+                    name: &name,
+                    branch: None,
+                    path: &short_path(&cwd, u16::MAX),
+                    dot: if drawer == WsDrawer::Pinned {
+                        "★"
+                    } else {
+                        "·"
+                    },
+                    dot_color: t.overlay0,
+                    nested: false,
+                    active: false,
+                    selected: false,
+                    hovered: false,
+                },
+                super::workspace_row::Palette {
+                    accent: t.accent,
+                    normal: t.subtext0,
+                    muted: t.overlay0,
+                    path: t.overlay0,
+                    branch: t.overlay0,
+                    active_bg: t.sel_bg,
+                    selected_bg: t.surface1,
+                },
+            );
+            app.ws_drawer_rects.push((
+                WsDrawerHit::Open(cwd.clone()),
+                Rect::new(area.x, y, text_w, stride),
+            ));
+            let mut buttons = vec![(
+                area.right().saturating_sub(3),
+                "×",
+                WsDrawerHit::Remove(drawer, cwd.clone()),
+            )];
+            if drawer == WsDrawer::History {
+                buttons.push((area.right().saturating_sub(4), "☆", WsDrawerHit::Pin(cwd)));
+            }
+            for (x, glyph, hit) in buttons {
+                if x > area.x + 2 {
+                    f.buffer_mut()[(x, y)]
+                        .set_symbol(glyph)
+                        .set_style(Style::new().fg(t.overlay1).bg(t.base));
+                    app.ws_drawer_rects.push((hit, Rect::new(x, y, 1, 1)));
+                }
+            }
+            y += stride;
+        }
+    }
 }
 
 /// The AGENTS dock: live agents then the on-disk resumable-session history as
@@ -1370,7 +1512,7 @@ mod tests {
     }
 
     use super::{bar_offset, list_capacity};
-    use crate::app::{App, BarDrag, SidebarBar};
+    use crate::app::{App, BarDrag, SidebarBar, WsDrawer, WsDrawerHit};
     use crate::event::AppEvent;
     use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, Terminal};
@@ -2185,6 +2327,86 @@ mod tests {
         click(&mut app, header.x + 6, header.y);
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert_eq!(app.dock_slots_geom[1].2.height, open.height);
+    }
+
+    #[test]
+    fn closed_workspaces_fill_the_pinned_and_history_drawers() {
+        let _env = crate::persist::test_env("ws-drawers-render");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.sidebars.left.docks = vec![
+            crate::app::DockKind::Workspaces,
+            crate::app::DockKind::Agents,
+        ];
+        app.pinned_closed_workspaces = vec![crate::persist::ClosedWorkspace {
+            name: "keeper".into(),
+            cwd: "/tmp/keeper".into(),
+        }];
+        app.closed_workspace_paths = vec!["/tmp/old-one".into(), "/tmp/keeper".into()];
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| crate::ui::render(f, app))
+                .unwrap()
+                .buffer
+                .clone()
+        };
+        let has = |buf: &Buffer, needle: &str| {
+            (0..buf.area.height).any(|r| {
+                (0..buf.area.width)
+                    .map(|c| buf[(c, r)].symbol())
+                    .collect::<String>()
+                    .contains(needle)
+            })
+        };
+        let click_on = |app: &mut App, want: WsDrawerHit| {
+            let rect = app
+                .ws_drawer_rects
+                .iter()
+                .find(|(h, _)| *h == want)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("no {want:?}"));
+            app.handle_event(AppEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + rect.width / 2,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        // Pinned starts open, History folded.
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ Pinned  1"));
+        assert!(has(&buf, "★ keeper"));
+        assert!(
+            has(&buf, "▸ History  1"),
+            "a pinned one is not repeated in History"
+        );
+        assert!(!has(&buf, "· old-one"));
+        click_on(&mut app, WsDrawerHit::Toggle(WsDrawer::History));
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ History  1"));
+        assert!(has(&buf, "· old-one"));
+
+        // ☆ moves a History row into Pinned; History, now empty, disappears.
+        click_on(&mut app, WsDrawerHit::Pin("/tmp/old-one".into()));
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ Pinned  2"));
+        assert!(!has(&buf, "History"));
+
+        // × on a Pinned row unpins it back into History.
+        click_on(
+            &mut app,
+            WsDrawerHit::Remove(WsDrawer::Pinned, "/tmp/keeper".into()),
+        );
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ History  1"));
+        assert!(has(&buf, "· keeper"));
+
+        // The drawer header folds it.
+        click_on(&mut app, WsDrawerHit::Toggle(WsDrawer::History));
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▸ History  1"));
+        assert!(!has(&buf, "· keeper"));
     }
 
     /// A click on the bar must land the thumb where it was clicked — i.e.
