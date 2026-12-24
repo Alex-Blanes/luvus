@@ -349,6 +349,38 @@ fn agent_fork_api_targets_an_inactive_tab_and_can_preserve_focus() {
 }
 
 #[test]
+fn agent_fork_api_forks_below_when_direction_is_down() {
+    let _env = crate::persist::test_env("agent-fork-api-down");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    let source = app.layout().focus;
+    {
+        let status = app.status.get_mut(&source).unwrap();
+        status.agent = "claude".into();
+        status.agent_session = Some(AgentSession {
+            agent: "claude".into(),
+            session_id: "sess-api-fork-down".into(),
+        });
+    }
+    let out = app
+        .dispatch(
+            "agent.fork",
+            &json!({"target": source.0.to_string(), "direction": "down"}),
+        )
+        .expect("known Claude session forks downward");
+    let fork = PaneId(out["pane"].as_str().unwrap().parse().unwrap());
+    let area = ratatui::layout::Rect::new(0, 0, 120, 40);
+    let rs = app.layout().pane_rect(area, source).unwrap();
+    let rf = app.layout().pane_rect(area, fork).unwrap();
+    assert_eq!(
+        (rf.x, rf.width),
+        (rs.x, rs.width),
+        "fork shares the source's column"
+    );
+    assert!(rf.y > rs.y, "fork sits below the source");
+}
+
+#[test]
 fn agent_fork_api_reports_validation_and_capability_errors() {
     let _env = crate::persist::test_env("agent-fork-api-errors");
     let (tx, _rx) = std::sync::mpsc::channel();
@@ -360,6 +392,8 @@ fn agent_fork_api_reports_validation_and_capability_errors() {
     for params in [
         json!({"target": target, "focus": "no"}),
         json!({"target": target, "name": "Bad Name"}),
+        json!({"target": target, "direction": "left"}),
+        json!({"target": target, "direction": 1}),
     ] {
         let err = app
             .dispatch("agent.fork", &params)
@@ -1338,6 +1372,34 @@ fn server_owned_agent_start_reserves_name_and_waits_for_detection() {
     assert_eq!(value["result"]["ready"], true);
     assert_eq!(value["result"]["name"], "reviewer");
     assert_eq!(value["result"]["status"], "working");
+}
+
+#[test]
+fn agent_start_refuses_an_argument_before_it_creates_a_pane() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(80, 24, tx).unwrap();
+    app.config.shell = "pwsh".to_string();
+    let before_panes = app.panes.len();
+    let before_events = crate::ipc::api::current_sequence(&app.events);
+    let (reply, response) = std::sync::mpsc::channel();
+
+    app.start_agent_launch(
+        "start-refused".into(),
+        json!({"name":"reviewer", "kind":"codex", "args":["a\" --flag \"b"], "timeout_s":10}),
+        reply,
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let value: Value = serde_json::from_str(&response.recv().unwrap()).unwrap();
+    assert_eq!(value["error"]["code"], "invalid_request");
+    assert_eq!(app.panes.len(), before_panes);
+    assert_eq!(
+        crate::ipc::api::current_sequence(&app.events),
+        before_events,
+        "no pane event is published"
+    );
+    assert!(app.agent_names.is_empty());
+    assert!(app.agent_starts.is_empty());
 }
 
 #[test]
@@ -2786,7 +2848,7 @@ fn reading_agent_titles_does_not_consume_or_publish_title_events() {
     );
 
     assert!(
-        app.agent_session_title_changed(pane),
+        app.handle_pty_data(pane).displayed_title_changed,
         "the change is still pending"
     );
     let events = events_after(&app, floor);
@@ -2796,7 +2858,7 @@ fn reading_agent_titles_does_not_consume_or_publish_title_events() {
     for _ in 0..3 {
         title_projections(&mut app, pane);
     }
-    assert!(!app.agent_session_title_changed(pane));
+    assert!(!app.handle_pty_data(pane).displayed_title_changed);
     assert_eq!(events_after(&app, floor).len(), 1, "no duplicate events");
 }
 

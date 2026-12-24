@@ -5,7 +5,7 @@
 use super::*;
 use crate::app::{GeneralRow, LayoutRow, ModuleRow, SettingsTab};
 use crate::module::manifest::SettingKind;
-use ratatui::widgets::{Borders, Clear};
+use ratatui::widgets::Borders;
 
 pub(super) struct SettingsHits {
     pub modal: Rect,
@@ -95,7 +95,7 @@ pub(super) fn draw_settings(
         centered_rect(area, w, h)
     };
 
-    f.render_widget(Clear, modal);
+    f.clear_overlay(modal);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -330,7 +330,7 @@ fn draw_content(
             // more palettes than fit a short modal).
             let avail = area.height.max(1) as usize;
             let themes = app.theme_registry.entries();
-            let total = themes.len();
+            let total = themes.len() + crate::app::THEME_FOLLOW_ROWS;
             let scroll = cursor
                 .saturating_sub(avail.saturating_sub(1))
                 .min(total.saturating_sub(avail));
@@ -343,7 +343,51 @@ fn draw_content(
                 .max()
                 .unwrap_or(9);
             for (vi, i) in (scroll..total).take(avail).enumerate() {
-                let entry = &themes[i];
+                if i < crate::app::THEME_FOLLOW_ROWS {
+                    let y = area.y + vi as u16;
+                    match i {
+                        0 => ctls.push(ctl_row(
+                            f,
+                            area,
+                            y,
+                            i,
+                            cursor,
+                            cat.set_theme_follow,
+                            toggle(app.config.theme_follow.auto_switch, t),
+                            t,
+                        )),
+                        1 => {
+                            let row = slider_row(
+                                f,
+                                area,
+                                y,
+                                i,
+                                cursor == i,
+                                cat.set_theme_follow_dark,
+                                app.theme_follow_label(true),
+                                t,
+                                &mut arrows,
+                            );
+                            ctls.push((i, row));
+                        }
+                        _ => {
+                            let row = slider_row(
+                                f,
+                                area,
+                                y,
+                                i,
+                                cursor == i,
+                                cat.set_theme_follow_light,
+                                app.theme_follow_label(false),
+                                t,
+                                &mut arrows,
+                            );
+                            ctls.push((i, row));
+                        }
+                    }
+                    continue;
+                }
+                let entry = &themes[i - crate::app::THEME_FOLLOW_ROWS];
                 let name = entry.id.as_str();
                 let row = Rect::new(area.x, area.y + vi as u16, area.width, 1);
                 let sel = i == cursor;
@@ -969,6 +1013,16 @@ fn draw_content(
                         toggle(app.config.layout.focus_follows_mouse, t),
                         t,
                     )),
+                    GeneralRow::KittyGraphics => ctls.push(ctl_row(
+                        f,
+                        area,
+                        y,
+                        i,
+                        cursor,
+                        cat.set_kitty_graphics,
+                        toggle(app.config.kitty_graphics, t),
+                        t,
+                    )),
                     GeneralRow::AgentTitle => ctls.push(ctl_row(
                         f,
                         area,
@@ -1495,7 +1549,7 @@ pub(super) fn draw_module_setting_prompt(f: &mut RenderTarget, area: Rect, app: 
         w,
         h,
     );
-    f.render_widget(Clear, rect);
+    f.clear_overlay(rect);
     let block = Block::new()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(t.border_focus).bg(t.surface0))
@@ -1767,14 +1821,8 @@ fn centered_rect(area: Rect, w: u16, h: u16) -> Rect {
 
 /// Dim the whole frame toward `crust` so the dialog reads as focused.
 fn dim_backdrop(f: &mut RenderTarget, area: Rect, t: &Theme) {
-    let buf = f.buffer_mut();
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.set_fg(t.overlay0);
-            cell.set_bg(t.crust);
-        }
-    }
+    f.cover_graphics(area);
+    f.dim_overlay_background(area, Some(t.overlay0), t.crust);
 }
 
 fn hline(f: &mut RenderTarget, x: u16, y: u16, w: u16, t: &Theme) {

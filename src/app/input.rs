@@ -306,7 +306,7 @@ fn copy_link_at_grid(
 }
 
 impl App {
-    fn handle_api_request(&mut self, req: crate::ipc::api::ApiRequest) -> bool {
+    pub(super) fn handle_api_request(&mut self, req: crate::ipc::api::ApiRequest) -> bool {
         if req.method == "terminal.backend.create" {
             self.start_backend_create(req);
             return true;
@@ -340,7 +340,12 @@ impl App {
         let Some(req) = self.prepare_diff_api(req) else {
             return true;
         };
+        let before = self.resume_saves.len();
         let response = self.handle_api(&req);
+        if self.resume_saves.len() > before {
+            self.resume_saves[before].reply = Some(req);
+            return true;
+        }
         let pending = serde_json::from_str::<serde_json::Value>(&response)
             .ok()
             .and_then(|value| {
@@ -549,7 +554,7 @@ impl App {
         }
     }
 
-    pub(crate) fn sync_program_status(
+    pub(crate) fn apply_program_status(
         &mut self,
         id: PaneId,
         store: crate::terminal::program_status::ProgramStatusStore,
@@ -560,6 +565,72 @@ impl App {
         let presentation_changed = status.sync_program_status(store, &self.manifests);
         self.detection_dirty.insert(id);
         presentation_changed
+    }
+
+    pub(crate) fn sync_program_status(
+        &mut self,
+        id: PaneId,
+        store: crate::terminal::program_status::ProgramStatusStore,
+    ) -> bool {
+        let presentation_changed = self.apply_program_status(id, store);
+        if presentation_changed {
+            self.publish_agent_session_title_if_changed(id);
+        }
+        presentation_changed
+    }
+
+    /// Apply one output wake. The server uses the same snapshot to classify
+    /// sidebar damage, so it never consumes a second title change in this wake.
+    pub(crate) fn handle_pty_data(&mut self, id: PaneId) -> ConsistentTitleSync {
+        if let Some(search) = self.pane_search.as_mut().filter(|search| search.pane == id) {
+            search.invalidate_matches();
+        }
+        // The reader's coalescing flag is deliberately NOT cleared here
+        // — it re-arms on the frame/detect cadence (`rearm_pty_notify`),
+        // so a saturated pane wakes the loop at the render rate, not
+        // once per PTY read.
+        if let Some(s) = self.status.get_mut(&id) {
+            s.last_activity = Instant::now();
+        }
+        if let Some(pane) = self.panes.get(&id) {
+            let _ = pane.take_resume_pending();
+            if let Some(text) = pane.take_pending_clipboard() {
+                self.pending_clipboard = Some(text);
+            }
+        }
+        let sync = self.sync_consistent_program_title(id);
+        // Every output path, including the server's direct one, collects
+        // OSC 7577 reports after the status they may depend on.
+        self.collect_program_resume(id);
+        // The PTY grid has already advanced by the time this event is
+        // delivered. A path resolved under the pointer before that
+        // output is no longer authoritative, even when the replacement
+        // happens to occupy the same screen cells. Require another
+        // deliberate mouse move to resolve the new contents.
+        if self
+            .hover_link
+            .as_ref()
+            .is_some_and(|hover| hover.pane == id)
+        {
+            self.hover_link = None;
+            self.link_scan_at = None;
+            // Retained PTY patching only repaints the engine's damaged
+            // rows. The hover may span other rows, so repair the whole
+            // client projection once to remove every OSC 8 target and
+            // underline that belonged to the old path.
+            self.force_redraw = true;
+        }
+        self.detection_dirty.insert(id);
+        if self.panes.contains_key(&id) {
+            self.runtime_cwd_dirty_panes.insert(id);
+        }
+        self.runtime_proc_dirty = true;
+        self.request_program_status_cleanup_scan(id);
+        // A parked `wait.output` for this pane just got new output to
+        // test against — resolve it on the same wake (docs/81).
+        self.check_output_waits(id);
+        self.backend_output_changed(id);
+        sync
     }
 
     /// Apply an event; returns whether it changed the rendered UI (→ the loop
@@ -576,17 +647,19 @@ impl App {
                 return true;
             }
             AppEvent::ProgramStatusChanged(id) => {
-                if let Some(store) = self
-                    .panes
-                    .get(&id)
-                    .and_then(|pane| pane.take_pending_program_status())
-                {
-                    self.sync_program_status(id, store);
-                }
-                return false; // detection decides which rendered consumers changed
+                let sync = self.sync_consistent_program_title(id);
+                self.request_program_status_cleanup_scan(id);
+                // This wake is queued before PtyData and consumes the OSC title
+                // generation. An unchanged report gives detection nothing to
+                // repaint, and hidden output does not redraw the sidebar, so a
+                // real title change has to request the frame itself. A repeated
+                // report whose displayed title is unchanged stays render-free.
+                return self.config.layout.agent_title && sync.displayed_title_changed;
             }
             AppEvent::IoCompleted(completion) => {
-                return completion.apply(self);
+                let changed = completion.apply(self);
+                self.retry_program_resume();
+                return changed;
             }
             AppEvent::BackendCreateReady {
                 id,
@@ -611,10 +684,55 @@ impl App {
                 let _ = reply.send(self.backend_create_preflight(&cwd, &placement));
                 return false;
             }
-            AppEvent::PtyReady { id, cwd } => {
+            AppEvent::PtyReady {
+                id,
+                cwd,
+                launched_command,
+                used_fallback,
+            } => {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.cwd = cwd;
+                    if used_fallback {
+                        if let Some(command) = launched_command.as_ref() {
+                            pane.command.clone_from(command);
+                        }
+                    }
                 }
+                if used_fallback {
+                    if let Some(command) = launched_command {
+                        if let Some(status) = self.status.get_mut(&id) {
+                            status.agent = command;
+                        }
+                    }
+                    let cleanup = self
+                        .panes
+                        .get(&id)
+                        .and_then(|pane| pane.resume().lock().ok())
+                        .map(|mut resume| resume.discard_failed_restore())
+                        .unwrap_or_default();
+                    crate::terminal::program_resume::remove_resume_paths(&cleanup);
+                    if let Some(text) = self.pending_native_resume.remove(&id) {
+                        if let Some(pane) = self.panes.get(&id) {
+                            pane.send(text.as_bytes());
+                        }
+                    }
+                    self.session_dirty = true;
+                } else if let Some(pane) = self.panes.get(&id) {
+                    self.pending_native_resume.remove(&id);
+                    let root = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+                    let root_start = pane
+                        .terminal_runtime()
+                        .and_then(|runtime| runtime.start_marker);
+                    if let Some(root_start) = root_start {
+                        let cleanup = pane
+                            .resume()
+                            .lock()
+                            .map(|mut resume| resume.adopt_spawned_root(root, &root_start, false))
+                            .unwrap_or_default();
+                        crate::terminal::program_resume::remove_resume_paths(&cleanup);
+                    }
+                }
+                self.collect_program_resume(id);
                 self.runtime_cwd_dirty = true;
                 self.runtime_proc_dirty = true;
                 self.register_backend_terminal(id);
@@ -769,6 +887,9 @@ impl App {
                     self.show_toast(format!("review progress not saved: {error}"));
                 }
                 return true;
+            }
+            AppEvent::HostTerminalColors(colors) => {
+                return self.apply_terminal_colors(&colors);
             }
             other => other,
         };
@@ -980,51 +1101,7 @@ impl App {
                 true
             }
             AppEvent::PtyData(id) => {
-                if let Some(search) = self.pane_search.as_mut().filter(|search| search.pane == id) {
-                    search.invalidate_matches();
-                }
-                // The reader's coalescing flag is deliberately NOT cleared here
-                // — it re-arms on the frame/detect cadence (`rearm_pty_notify`),
-                // so a saturated pane wakes the loop at the render rate, not
-                // once per PTY read.
-                if let Some(s) = self.status.get_mut(&id) {
-                    s.last_activity = Instant::now();
-                }
-                if let Some(pane) = self.panes.get(&id) {
-                    if let Some(text) = pane.take_pending_clipboard() {
-                        self.pending_clipboard = Some(text);
-                    }
-                    if let Some(store) = pane.take_pending_program_status() {
-                        self.sync_program_status(id, store);
-                    }
-                }
-                // The PTY grid has already advanced by the time this event is
-                // delivered. A path resolved under the pointer before that
-                // output is no longer authoritative, even when the replacement
-                // happens to occupy the same screen cells. Require another
-                // deliberate mouse move to resolve the new contents.
-                if self
-                    .hover_link
-                    .as_ref()
-                    .is_some_and(|hover| hover.pane == id)
-                {
-                    self.hover_link = None;
-                    self.link_scan_at = None;
-                    // Retained PTY patching only repaints the engine's damaged
-                    // rows. The hover may span other rows, so repair the whole
-                    // client projection once to remove every OSC 8 target and
-                    // underline that belonged to the old path.
-                    self.force_redraw = true;
-                }
-                self.detection_dirty.insert(id);
-                if self.panes.contains_key(&id) {
-                    self.runtime_cwd_dirty_panes.insert(id);
-                }
-                self.runtime_proc_dirty = true;
-                // A parked `wait.output` for this pane just got new output to
-                // test against — resolve it on the same wake (docs/81).
-                self.check_output_waits(id);
-                self.backend_output_changed(id);
+                self.handle_pty_data(id);
                 true // the pane's screen advanced
             }
             AppEvent::PtyExit(id) => {
@@ -1157,8 +1234,9 @@ impl App {
             // exit changes the visible sidebar immediately. `apply_proc_scan`
             // distinguishes those cases so the common scan stays render-free.
             AppEvent::ProcScanned(found) => {
-                let scan_succeeded = found.is_some();
-                let changed = self.apply_proc_scan(found);
+                let scan_succeeded = found.commands.is_some();
+                self.apply_resume_liveness(found.resume, found.foreground);
+                let changed = self.apply_proc_scan(found.commands);
                 if scan_succeeded {
                     changed | self.reconcile_durable_active_targets(None)
                 } else {
@@ -1287,7 +1365,21 @@ impl App {
                     .as_mut()
                     .filter(|f| f.instance == instance && f.generation == generation)
                 {
+                    let selected = filter.selected_path.clone();
                     filter.rows = rows;
+                    if let Some(selected) = selected {
+                        if let Some(index) = filter.rows.iter().position(|row| row.path == selected)
+                        {
+                            self.file_tree.cursor = index;
+                            filter.activation_blocked = false;
+                        } else {
+                            filter.activation_blocked = true;
+                        }
+                    } else {
+                        self.file_tree.cursor = 0;
+                        filter.selected_path = filter.rows.first().map(|row| row.path.clone());
+                        filter.activation_blocked = filter.selected_path.is_none();
+                    }
                     filter.partial = partial;
                     filter.loading = false;
                     true
@@ -1296,7 +1388,10 @@ impl App {
                 }
             }
             AppEvent::DirRead { path, entries } => {
-                self.file_tree.apply_dir(path.clone(), entries);
+                match entries {
+                    Some(entries) => self.file_tree.apply_dir(path.clone(), entries),
+                    None => self.file_tree.apply_dir_failed(path.clone()),
+                }
                 self.finish_pending_files_api(&path);
                 true
             }
@@ -1469,8 +1564,10 @@ impl App {
                 self.upstream_available = Some(version);
                 changed
             }
-            // Handled by the server loop; never reaches here at runtime.
-            AppEvent::ClientConnected { .. }
+            // Handled before the empty-workspace guard, or by the server loop.
+            AppEvent::HostTerminalColors(_)
+            | AppEvent::ClientConnected { .. }
+            | AppEvent::ClientTerminalColors { .. }
             | AppEvent::ClientDetach { .. }
             | AppEvent::ClientSurfaceInterest { .. }
             | AppEvent::ClientPrepareSurface { .. }
@@ -1480,6 +1577,7 @@ impl App {
             | AppEvent::ClientShellWorkspaceMenu { .. }
             | AppEvent::ClientOpenWorkspacePicker { .. }
             | AppEvent::ClientCellPixels { .. }
+            | AppEvent::ClientHostGraphics { .. }
             | AppEvent::ClientInput { .. }
             | AppEvent::ClientClipboardSucceeded { .. }
             | AppEvent::Shutdown => false,
@@ -1601,7 +1699,12 @@ impl App {
             Self::handle_pane_rename_key
         } else {
             if self.files_focused && self.files_mode == crate::diff::FilesMode::Files {
-                if let Some(filter) = self.file_tree.filter.as_mut() {
+                if let Some(filter) = self
+                    .file_tree
+                    .filter
+                    .as_mut()
+                    .filter(|filter| filter.editing)
+                {
                     if self.file_menu.is_none() {
                         filter.append(s);
                         self.file_tree.cursor = 0;
@@ -1609,8 +1712,30 @@ impl App {
                     }
                     return true;
                 }
+                if self.file_search.editing() {
+                    self.file_search.append(s);
+                    self.locate_file_search(true, true);
+                    return true;
+                }
             }
-            return false;
+            if self.files_focused && self.files_mode == crate::diff::FilesMode::Diff {
+                if self.diff.list_search.editing() {
+                    self.diff.list_search.append(s);
+                    self.locate_diff_search(true, true);
+                    return true;
+                }
+                if self.diff.list_query.editing() {
+                    self.diff.list_query.append(s);
+                    self.diff.rebuild_rows();
+                    return true;
+                }
+            }
+            if self.sidebar_query_paste(s) {
+                return true;
+            }
+            // A focused FILES or DIFF list owns paste even after its query is
+            // committed. Falling through would type into the pane underneath.
+            return self.files_focused || self.sidebar_focus.is_some();
         };
         for c in s.chars().filter(|c| !c.is_control()) {
             handler(self, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
@@ -1826,6 +1951,10 @@ impl App {
         let sidebar_before = self.hover_sidebar;
         let link_before = self.hover_link.clone();
         let focus_before = self.layout().focus;
+        let pane_menu_selection_before = self
+            .pane_menu
+            .as_ref()
+            .map(|menu| (menu.selected, menu.move_selected));
 
         self.apply_mouse(m);
 
@@ -1842,6 +1971,11 @@ impl App {
             || sidebar_before != self.hover_sidebar
             || link_before != self.hover_link
             || focus_before != self.layout().focus
+            || pane_menu_selection_before
+                != self
+                    .pane_menu
+                    .as_ref()
+                    .map(|menu| (menu.selected, menu.move_selected))
     }
 
     /// The hover-highlighted rectangle containing `at`, if any. Moving within
@@ -2074,6 +2208,19 @@ impl App {
         }
         // Track the cursor for hover affordances (e.g. the session delete ✕).
         self.hover = Some((m.column, m.row));
+        // A pointer gesture takes the pane menu back from the keyboard. Leaving
+        // the selected row set makes the next frame scroll that row into view
+        // and ignore hover, including a wheel the user just aimed at the menu.
+        if self
+            .pane_menu
+            .as_ref()
+            .is_some_and(|menu| menu.selected.is_some() || menu.move_selected.is_some())
+        {
+            if let Some(menu) = self.pane_menu.as_mut() {
+                menu.selected = None;
+                menu.move_selected = None;
+            }
+        }
         if let MouseEventKind::Down(_) = m.kind {
             self.menu_scroll.press(m.column, m.row);
         }
@@ -2623,7 +2770,13 @@ impl App {
             if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
                 self.open_tab_menu(*i, c, r);
             } else if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_ws_menu(*i, c, r);
+                if self
+                    .workspaces
+                    .get(*i)
+                    .is_some_and(|ws| self.workspace_hit_ids.get(i) == Some(&ws.id))
+                {
+                    self.open_ws_menu(*i, c, r);
+                }
             } else if let Some((id, _)) = self.agent_rects.iter().find(|(_, rect)| hit(*rect)) {
                 self.open_agent_menu(AgentTarget::Live(*id), c, r); // live agent → Close
             } else if let Some((id, _)) = self.automation_rects.iter().find(|(_, rect)| hit(*rect))
@@ -2635,11 +2788,22 @@ impl App {
                     self.open_agent_menu(AgentTarget::Automation(id), c, r);
                 }
             } else if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_agent_menu(AgentTarget::Session(*i), c, r); // session → Resume/Close
+                if self
+                    .resumable
+                    .get(*i)
+                    .is_some_and(|session| self.session_hit_ids.get(i) == Some(&session.session_id))
+                {
+                    self.open_agent_menu(AgentTarget::Session(*i), c, r);
+                } // session → Resume/Close
             } else if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_diff_menu(*row, c, r);
+                if self.diff_hit_is_current(*row) {
+                    self.open_diff_menu(*row, c, r);
+                }
             } else if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
-                self.open_file_menu(*i, c, r); // FILES-dock row → new/rename/delete (docs/38)
+                let i = *i;
+                if self.file_hit_is_current(i) {
+                    self.open_file_menu(i, c, r);
+                }
             } else if let Some(automation) =
                 self.orch_hits
                     .iter()
@@ -2991,10 +3155,18 @@ impl App {
                             ViewKind::Preview(view) => &view.search,
                             ViewKind::Diff(view) => &view.search,
                         };
+                        // A DIFF note owns text input the same way a search box
+                        // does: a focus change would send the next characters —
+                        // and the Enter that saves the note — to another pane.
                         search.as_ref().is_some_and(|search| search.editing)
+                            || matches!(view, ViewKind::Diff(view) if view.note_draft.is_some())
                     })
                     && self.pane_search.is_none()
                     && self.copy_mode.is_none()
+                    && !self
+                        .diff_agent_picker
+                        .as_ref()
+                        .is_some_and(|picker| picker.view == self.layout().focus)
                     && self.selection.is_none()
                     && self.mouse_grab.is_none()
                     && self.suppressed_mouse_buttons == 0
@@ -3289,6 +3461,32 @@ impl App {
                 return;
             }
         }
+        if self.workspace_clear_rect.is_some_and(hit) {
+            if self.workspace_clear_is_search {
+                self.workspace_search.clear_committed();
+                self.workspace_search_miss = false;
+            } else {
+                self.workspace_query.clear_committed();
+            }
+            self.sidebar_focus = Some(SidebarListFocus::Workspaces);
+            self.files_focused = false;
+            let rows = self.filtered_workspace_rows();
+            self.align_workspace_cursor(&rows);
+            return;
+        }
+        if self.agent_clear_rect.is_some_and(hit) {
+            if self.agent_clear_is_search {
+                self.agent_search.clear_committed();
+                self.agent_search_miss = false;
+            } else {
+                self.agent_query.clear_committed();
+            }
+            self.sidebar_focus = Some(SidebarListFocus::Agents);
+            self.files_focused = false;
+            let rows = self.filtered_agent_targets();
+            self.align_agent_cursor(&rows);
+            return;
+        }
         if let Some((i, _)) = self.tab_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
             if i >= self.ws().tabs.len() {
@@ -3306,10 +3504,10 @@ impl App {
             // A keyboard-focused list scrolls its cursor back into view on every
             // draw, which would undo the drag. The bar is a pointer action, so it
             // returns input to the pane exactly as a row click does. An open FILES
-            // filter keeps the keyboard (its prompt is still taking text);
-            // `update_bar_drag` moves its cursor with the list instead.
+            // filter or a query being typed keeps the keyboard (its prompt is still
+            // taking text); `update_bar_drag` moves the cursor with the list instead.
             match which {
-                BarDrag::Files if self.file_tree.filter.is_some() => {}
+                _ if self.bar_list_takes_text(which) => {}
                 BarDrag::Files => self.files_focused = false,
                 BarDrag::Workspaces | BarDrag::Agents => self.sidebar_focus = None,
             }
@@ -3357,6 +3555,13 @@ impl App {
         // Clicking a resumable session row reopens it into a pane.
         if let Some((i, _)) = self.session_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
+            if !self
+                .resumable
+                .get(i)
+                .is_some_and(|session| self.session_hit_ids.get(&i) == Some(&session.session_id))
+            {
+                return;
+            }
             self.sidebar_focus = None;
             self.resume_session(i);
             return;
@@ -3365,8 +3570,34 @@ impl App {
             self.set_files_mode(*mode);
             return;
         }
+        if self.file_search_clear_rect.is_some_and(hit) {
+            self.file_search.clear_committed();
+            self.file_search_miss = false;
+            self.file_located = None;
+            self.files_focused = true;
+            return;
+        }
+        if self.file_filter_clear_rect.is_some_and(hit) {
+            self.file_tree.clear_filter();
+            self.files_focused = true;
+            return;
+        }
+        if self.diff_clear_rect.is_some_and(hit) {
+            if self.diff_clear_is_search {
+                self.diff.list_search.clear_committed();
+                self.diff.list_search_miss = false;
+            } else {
+                self.diff.list_query.clear_committed();
+                self.diff.rebuild_rows();
+            }
+            self.files_focused = true;
+            return;
+        }
         if let Some((row, _)) = self.diff_row_rects.iter().find(|(_, rect)| hit(*rect)) {
             let row = *row;
+            if !self.diff_hit_is_current(row) {
+                return;
+            }
             let target = if m.modifiers.contains(KeyModifiers::SHIFT) {
                 crate::app::files::OpenTarget::Pane
             } else {
@@ -3382,6 +3613,9 @@ impl App {
         // read-only pane beside the focus, and never configurable.
         if let Some((i, _)) = self.file_tree_rects.iter().find(|(_, rect)| hit(*rect)) {
             let i = *i;
+            if !self.file_hit_is_current(i) {
+                return;
+            }
             let target = if m.modifiers.contains(KeyModifiers::SHIFT) {
                 crate::app::files::OpenTarget::Pane
             } else {
@@ -3426,10 +3660,22 @@ impl App {
             return;
         }
         if let Some((i, _)) = self.ws_rects.iter().find(|(_, rect)| hit(*rect)) {
-            let i = (*i).min(self.workspaces.len().saturating_sub(1));
-            self.sidebar_focus = None;
+            let i = *i;
+            if !self
+                .workspaces
+                .get(i)
+                .is_some_and(|ws| self.workspace_hit_ids.get(&i) == Some(&ws.id))
+            {
+                return;
+            }
             let tab = self.workspaces[i].active_tab;
-            let pane = self.workspaces[i].tabs[tab].layout.focus;
+            // A workspace without tabs has no pane to focus. Selecting it would
+            // leave the active layout empty, so the click does nothing and
+            // keyboard focus stays where it was.
+            let Some(pane) = self.workspaces[i].tabs.get(tab).map(|tab| tab.layout.focus) else {
+                return;
+            };
+            self.sidebar_focus = None;
             self.focus_location(i, tab, pane);
             return;
         }
@@ -3559,15 +3805,46 @@ impl App {
             return;
         };
         let off = crate::ui::sidebar::bar_offset(bar, r);
+        let takes_text = self.bar_list_takes_text(which);
         match which {
-            BarDrag::Workspaces => self.workspaces_scroll = off,
-            BarDrag::Agents => self.agents_scroll = off,
+            BarDrag::Workspaces => {
+                self.workspaces_scroll = off;
+                if takes_text {
+                    self.workspace_cursor = off;
+                    let rows = self.filtered_workspace_rows();
+                    self.remember_workspace_selection(&rows);
+                }
+            }
+            BarDrag::Agents => {
+                self.agents_scroll = off;
+                if takes_text {
+                    self.agent_cursor = off;
+                    let rows = self.filtered_agent_targets();
+                    self.remember_agent_selection(&rows);
+                }
+            }
             BarDrag::Files => {
                 self.file_tree.scroll = off;
-                if self.file_tree.filter.is_some() {
+                if takes_text {
                     self.file_tree.cursor = off;
                 }
             }
+        }
+    }
+
+    /// Whether a sidebar list's own prompt (a query being typed, or the open
+    /// FILES filter) has the keyboard, so dragging its bar must not take it away.
+    fn bar_list_takes_text(&self, which: BarDrag) -> bool {
+        match which {
+            BarDrag::Workspaces => {
+                self.sidebar_focus == Some(SidebarListFocus::Workspaces)
+                    && (self.workspace_search.editing() || self.workspace_query.editing())
+            }
+            BarDrag::Agents => {
+                self.sidebar_focus == Some(SidebarListFocus::Agents)
+                    && (self.agent_search.editing() || self.agent_query.editing())
+            }
+            BarDrag::Files => self.file_tree.filter.is_some() || self.file_search.editing(),
         }
     }
 
@@ -4405,8 +4682,16 @@ impl App {
         };
         let cwd = pane.cwd.clone();
         let pid = pane.child_pid.load(std::sync::atomic::Ordering::SeqCst);
+        let names_only = pane
+            .resume()
+            .lock()
+            .map_or(true, |resume| resume.hide_process_arguments());
         let procs = if pid != 0 {
-            ensure_process_tree_root(pid, &pane.command, crate::platform::process_tree(pid))
+            ensure_process_tree_root(
+                pid,
+                &pane.command,
+                crate::platform::inspect_process_tree(pid, names_only),
+            )
         } else {
             Vec::new()
         };
@@ -5184,7 +5469,12 @@ impl App {
                     C::FileView(focus)
                 }
             }
-            Some(ViewKind::Diff(_)) if self.diff_agent_picker.is_some() => {
+            Some(ViewKind::Diff(_))
+                if self
+                    .diff_agent_picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.view == focus) =>
+            {
                 C::DiffAgentPicker(focus)
             }
             Some(ViewKind::Diff(view)) => {
@@ -5470,10 +5760,41 @@ impl App {
         // Editing a FILES query has the same precedence as other text inputs.
         if self.files_focused
             && self.files_mode == crate::diff::FilesMode::Files
-            && self.file_tree.filter.is_some()
+            && (self
+                .file_tree
+                .filter
+                .as_ref()
+                .is_some_and(|filter| filter.editing)
+                || self.file_search.editing())
             && !self.prefix.matches(&key)
         {
             return self.handle_file_tree_key(key);
+        }
+        if self.files_focused
+            && self.files_mode == crate::diff::FilesMode::Diff
+            && (self.diff.list_query.editing() || self.diff.list_search.editing())
+            && !self.prefix.matches(&key)
+        {
+            return self.handle_diff_list_key(key);
+        }
+        // Editing a dock query owns ordinary characters before direct
+        // shortcuts, matching the FILES filter. The prefix still wins.
+        if let Some(focus) = self.sidebar_focus {
+            let editing = match focus {
+                SidebarListFocus::Workspaces => {
+                    self.workspace_query.editing() || self.workspace_search.editing()
+                }
+                SidebarListFocus::Agents => {
+                    self.agent_query.editing() || self.agent_search.editing()
+                }
+            };
+            if editing && !self.prefix.matches(&key) {
+                match focus {
+                    SidebarListFocus::Workspaces => self.handle_workspaces_key(key),
+                    SidebarListFocus::Agents => self.handle_agents_key(key),
+                };
+                return true;
+            }
         }
         // Explicit direct shortcuts are the only normal-mode keys Luvus takes
         // before pane/dashboard dispatch. The configured prefix retains
@@ -5491,6 +5812,10 @@ impl App {
         // WORKSPACES/AGENTS dock focus is explicit and separate from pane focus.
         if let Some(focus) = self.sidebar_focus {
             if self.prefix.matches(&key) {
+                self.workspace_query.commit();
+                self.agent_query.commit();
+                self.workspace_search.commit();
+                self.agent_search.commit();
                 self.sidebar_focus = None;
                 self.mode = Mode::Prefix;
             } else {
@@ -5506,6 +5831,9 @@ impl App {
         // keys never leak into the pane until Esc/q returns control to it.
         if self.files_focused {
             if self.prefix.matches(&key) {
+                self.file_search.commit();
+                self.diff.list_query.commit();
+                self.diff.list_search.commit();
                 self.files_focused = false;
                 self.mode = Mode::Prefix;
             } else {
@@ -6378,16 +6706,36 @@ mod tests {
         app.files_focused = true;
         app.files_mode = crate::diff::FilesMode::Files;
         app.handle_event(phase_event(
-            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
             KeyModifiers::NONE,
             KeyEventKind::Press,
         ));
         app.handle_event(phase_event(
-            KeyCode::Char('f'),
+            KeyCode::Char('\\'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
         ));
-        assert!(app.file_tree.filter.is_some(), "f opens the FILES filter");
+        assert!(
+            app.file_tree.filter.is_some(),
+            "backslash opens the FILES filter"
+        );
+        let pane = app.layout().focus;
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_input_sender_for_test(input_tx);
+        app.file_tree.filter.as_mut().unwrap().editing = false;
+        assert!(app.handle_event(crate::event::AppEvent::Paste("secret".into())));
+        assert!(
+            input_rx.try_recv().is_err(),
+            "committed FILES focus consumes paste"
+        );
+        app.file_tree.filter = Some(crate::files::filter::FileFilter::start(
+            app.file_tree.root().to_path_buf(),
+            std::sync::mpsc::channel().0,
+            (0, 0),
+        ));
         app.handle_event(phase_event(
             KeyCode::Char('r'),
             KeyModifiers::NONE,
@@ -9408,6 +9756,234 @@ mod link_click_tests {
     }
 
     #[test]
+    fn hover_focus_preserves_the_diff_agent_picker() {
+        let _env = crate::persist::test_env("hover-focus-diff-picker");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        let view = crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        );
+        app.panes.remove(&first);
+        app.views.insert(first, ViewKind::Diff(Box::new(view)));
+        app.diff_agent_picker = Some(crate::diff::DiffAgentPicker {
+            view: first,
+            choices: Vec::new(),
+            cursor: 0,
+            scope: crate::diff::DiffSendScope::CurrentFile,
+        });
+
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+
+        app.diff_agent_picker = None;
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    fn sample_diff_view() -> crate::diff::DiffView {
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        )
+    }
+
+    fn attach_diff_view(app: &mut App, id: crate::ids::PaneId) {
+        app.panes.remove(&id);
+        app.views
+            .insert(id, ViewKind::Diff(Box::new(sample_diff_view())));
+    }
+
+    fn agent_picker(view: crate::ids::PaneId) -> crate::diff::DiffAgentPicker {
+        crate::diff::DiffAgentPicker {
+            view,
+            choices: Vec::new(),
+            cursor: 0,
+            scope: crate::diff::DiffSendScope::CurrentFile,
+        }
+    }
+
+    #[test]
+    fn closing_a_diff_view_clears_its_agent_picker() {
+        let _env = crate::persist::test_env("hover-focus-picker-close");
+        let Fixture {
+            mut app,
+            mut term,
+            pane,
+            ..
+        } = fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let second = app
+            .split_pane(pane, crate::layout::Axis::Col, false)
+            .expect("second pane");
+        let third = app
+            .split_pane(second, crate::layout::Axis::Col, false)
+            .expect("third pane");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        attach_diff_view(&mut app, pane);
+        app.diff_agent_picker = Some(agent_picker(pane));
+
+        app.close_pane(pane);
+        assert!(
+            app.diff_agent_picker.is_none(),
+            "the picker does not outlive its view"
+        );
+
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let focus = app.layout().focus;
+        let target = [second, third]
+            .into_iter()
+            .find(|id| *id != focus)
+            .expect("a pane that is not focused");
+        let at = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == target)
+            .map(|(_, rect)| *rect)
+            .expect("the remaining pane is on screen");
+        app.handle_event(mouse(
+            MouseEventKind::Moved,
+            (at.x, at.y),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(app.layout().focus, target, "hover focus works again");
+    }
+
+    #[test]
+    fn diff_agent_picker_ignores_keys_from_another_view() {
+        let _env = crate::persist::test_env("hover-focus-picker-owner");
+        let Fixture {
+            mut app,
+            mut term,
+            pane,
+            ..
+        } = fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let other = app
+            .split_pane(pane, crate::layout::Axis::Col, false)
+            .expect("second view");
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        attach_diff_view(&mut app, pane);
+        attach_diff_view(&mut app, other);
+        let (workspace, tab) = app
+            .pane_location(other)
+            .expect("the second view is in a tab");
+        app.focus_location(workspace, tab, other);
+        assert_eq!(app.layout().focus, other, "the non-owner view holds focus");
+        let mut picker = agent_picker(pane);
+        picker.choices = vec![
+            crate::diff::DiffAgentChoice {
+                pane,
+                label: "first".into(),
+            },
+            crate::diff::DiffAgentChoice {
+                pane: other,
+                label: "second".into(),
+            },
+        ];
+        app.diff_agent_picker = Some(picker);
+
+        // A key the picker consumes itself: without owner scoping this moves its
+        // cursor, so a surviving cursor proves the key went to the view instead.
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('j'),
+            KeyModifiers::NONE,
+        )));
+        let picker = app
+            .diff_agent_picker
+            .as_ref()
+            .expect("another view's keys must not take the picker");
+        assert_eq!(picker.cursor, 0, "another view's keys must not move it");
+        assert_eq!(
+            app.layout().focus,
+            other,
+            "the key stays with the focused view"
+        );
+
+        let at = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, rect)| *rect)
+            .expect("the owning view is on screen");
+        app.handle_event(mouse(
+            MouseEventKind::Moved,
+            (at.x, at.y),
+            KeyModifiers::NONE,
+        ));
+        assert_eq!(
+            app.layout().focus,
+            pane,
+            "hover leaves a view that does not own the picker"
+        );
+    }
+
+    #[test]
+    fn hover_focus_preserves_a_diff_note_draft() {
+        let _env = crate::persist::test_env("hover-focus-diff-note");
+        let (mut app, first, second, at) = split_hover_fixture();
+        app.config.layout.focus_follows_mouse = true;
+        let path = crate::diff::RepoPath::from_path(std::path::Path::new("sample.txt")).unwrap();
+        let mut view = crate::diff::DiffView::new(
+            std::path::PathBuf::from("/repo"),
+            crate::diff::DiffKey {
+                repo_id: "repo".into(),
+                worktree_id: "tree".into(),
+                layer: crate::diff::DiffLayer::Worktree,
+                old_path: Some(path.clone()),
+                new_path: Some(path),
+            },
+            crate::diff::DiffLayoutPreference::Stack,
+            3,
+            false,
+            false,
+        );
+        view.note_draft = Some(String::new());
+        app.panes.remove(&first);
+        app.views.insert(first, ViewKind::Diff(Box::new(view)));
+
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, first);
+        app.handle_event(crate::event::AppEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        let ViewKind::Diff(view) = app.views.get(&first).unwrap() else {
+            panic!("the DIFF view stays attached");
+        };
+        assert_eq!(view.note_draft.as_deref(), Some("x"));
+
+        app.views.remove(&first);
+        app.handle_event(mouse(MouseEventKind::Moved, at, KeyModifiers::NONE));
+        assert_eq!(app.layout().focus, second);
+    }
+
+    #[test]
     fn hover_focus_respects_modal_selection_and_drag_ownership() {
         let _env = crate::persist::test_env("hover-focus-ownership");
         let (mut app, first, second, at) = split_hover_fixture();
@@ -10620,6 +11196,67 @@ mod link_click_tests {
         assert!(app.pane_menu_items().contains(&PaneMenuItem::OpenLink));
         app.pane_menu_action(PaneMenuItem::OpenLink);
         assert_eq!(app.pending_open_url.as_deref(), Some(URL));
+    }
+
+    #[test]
+    fn keyboard_pane_menu_ignores_a_link_drawn_at_the_pane_center() {
+        let _env = crate::persist::test_env("pane-menu-center-link");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let pane = app.layout().focus;
+        let pane_rect = app
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .expect("pane geometry")
+            .1;
+        let center = (
+            pane_rect.x.saturating_add(pane_rect.width / 2),
+            pane_rect.y.saturating_add(pane_rect.height / 2),
+        );
+        let content = app
+            .pane_content_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .expect("pane content")
+            .1;
+        assert!(
+            center.0 >= content.x
+                && center.0 < content.right()
+                && center.1 >= content.y
+                && center.1 < content.bottom(),
+            "the pane center must land in its terminal grid"
+        );
+        let grid_col = center.0 - content.x;
+        let grid_row = center.1 - content.y;
+        let start = grid_col.saturating_sub(8);
+        app.panes
+            .get(&pane)
+            .unwrap()
+            .engine
+            .lock()
+            .unwrap()
+            .advance(format!("\x1b[{};{}H{URL}", grid_row + 1, start + 1).as_bytes());
+        assert!(
+            app.link_at_screen(center.0, center.1).is_some(),
+            "the center cell is a real link"
+        );
+
+        app.open_focused_pane_menu();
+        assert!(app.pane_menu.as_ref().unwrap().link.is_none());
+        assert!(!app.pane_menu_items().contains(&PaneMenuItem::OpenLink));
+        assert!(!app.pane_menu_items().contains(&PaneMenuItem::OpenFile));
+
+        app.open_pane_menu(pane, center.0, center.1);
+        assert_eq!(
+            app.pane_menu.as_ref().unwrap().link,
+            Some(LinkTarget::Url(URL.to_string())),
+            "a right-click on the same cell still offers the link"
+        );
+        assert!(app.pane_menu_items().contains(&PaneMenuItem::OpenLink));
     }
 
     /// The double-click fallback: the whitespace-delimited word under a cell,

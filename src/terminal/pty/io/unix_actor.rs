@@ -123,8 +123,10 @@ pub(super) fn start(
     engine: Arc<Mutex<dyn VtEngine>>,
     app_tx: mpsc::Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) -> io::Result<()> {
     let source = master
         .as_raw_fd()
@@ -148,8 +150,10 @@ pub(super) fn start(
                 engine,
                 app_tx,
                 data_pending,
+                resume_pending,
                 content_revision,
                 cancelled,
+                resume,
             );
         })?;
     Ok(())
@@ -164,11 +168,14 @@ fn actor_loop(
     engine: Arc<Mutex<dyn VtEngine>>,
     app_tx: mpsc::Sender<AppEvent>,
     data_pending: Arc<AtomicBool>,
+    resume_pending: Arc<AtomicBool>,
     content_revision: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    resume: Arc<Mutex<crate::terminal::program_resume::ProgramResume>>,
 ) {
     let mut pending = VecDeque::new();
     let mut read_buffer = [0u8; PTY_READ_BUFFER_BYTES];
+    let mut resume_scratch = Vec::new();
     let mut history_compaction_started = None;
     let mut history_compaction_deadline = None;
     loop {
@@ -189,7 +196,11 @@ fn actor_loop(
         }
         arm_or_finish_submit_delay(&mut pending, now);
         let wants_write = matches!(pending.front(), Some(PendingWrite::Bytes { .. }));
-        let timeout = poll_timeout(&pending, history_compaction_deadline, now);
+        let output_deadline = engine
+            .lock()
+            .ok()
+            .and_then(|terminal| terminal.output_deadline());
+        let timeout = poll_timeout(&pending, history_compaction_deadline, output_deadline, now);
         let mut fds = [
             libc::pollfd {
                 fd: master.as_raw_fd(),
@@ -208,6 +219,31 @@ fn actor_loop(
                 continue;
             }
             break;
+        }
+        if result == 0 {
+            if output_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                let expired = engine
+                    .lock()
+                    .is_ok_and(|mut terminal| terminal.expire_output(Instant::now()));
+                if expired {
+                    content_revision.fetch_add(1, Ordering::Release);
+                    if !data_pending.swap(true, Ordering::AcqRel)
+                        && app_tx.send(AppEvent::PtyData(id)).is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            if history_compaction_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+                let more = engine
+                    .lock()
+                    .is_ok_and(|mut terminal| terminal.finish_output_batch_step());
+                history_compaction_deadline = more.then(Instant::now);
+                if !more {
+                    history_compaction_started = None;
+                }
+            }
+            continue;
         }
         if fds[1].revents & libc::POLLIN != 0 {
             wake.drain();
@@ -229,24 +265,45 @@ fn actor_loop(
             match read_available(
                 master.as_raw_fd(),
                 &mut read_buffer,
+                &mut resume_scratch,
                 &engine,
                 &content_revision,
+                &resume,
+                &resume_pending,
             ) {
-                Ok(ReadState::Data) => {
+                Ok((ReadState::Data, resume_wake)) => {
                     let now = Instant::now();
                     let started = *history_compaction_started.get_or_insert(now);
                     history_compaction_deadline = Some(
                         (now + HISTORY_COMPACTION_QUIET)
                             .min(started + HISTORY_COMPACTION_MAX_DEFER),
                     );
-                    if !data_pending.swap(true, Ordering::AcqRel)
-                        && app_tx.send(AppEvent::PtyData(id)).is_err()
-                    {
+                    let data_wake = !data_pending.swap(true, Ordering::AcqRel);
+                    if (data_wake || resume_wake) && app_tx.send(AppEvent::PtyData(id)).is_err() {
                         break;
                     }
                 }
-                Ok(ReadState::WouldBlock) if terminal_events & libc::POLLHUP == 0 => {}
-                Ok(ReadState::WouldBlock | ReadState::Eof) | Err(_) => break,
+                Ok((ReadState::WouldBlock, resume_wake))
+                    if terminal_events & libc::POLLHUP == 0 =>
+                {
+                    if resume_wake && app_tx.send(AppEvent::PtyData(id)).is_err() {
+                        break;
+                    }
+                }
+                Ok((ReadState::WouldBlock | ReadState::Eof, _)) | Err(_) => {
+                    let expired = engine.lock().is_ok_and(|mut terminal| {
+                        let Some(deadline) = terminal.output_deadline() else {
+                            return false;
+                        };
+                        terminal.expire_output(deadline)
+                    });
+                    if expired {
+                        content_revision.fetch_add(1, Ordering::Release);
+                        let _ = data_pending.swap(true, Ordering::AcqRel);
+                        let _ = app_tx.send(AppEvent::PtyData(id));
+                    }
+                    break;
+                }
             }
         }
         if terminal_events & (libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -273,6 +330,18 @@ fn actor_loop(
         {
             thread::yield_now();
         }
+    }
+    // EOF/cancellation must not leave a final synchronized frame hidden.
+    let expired = engine.lock().is_ok_and(|mut terminal| {
+        let Some(deadline) = terminal.output_deadline() else {
+            return false;
+        };
+        terminal.expire_output(deadline)
+    });
+    if expired {
+        content_revision.fetch_add(1, Ordering::AcqRel);
+        let _ = data_pending.swap(true, Ordering::AcqRel);
+        let _ = app_tx.send(AppEvent::PtyData(id));
     }
     let _ = app_tx.send(AppEvent::PtyIoClosed(id));
 }
@@ -335,6 +404,7 @@ fn arm_or_finish_submit_delay(pending: &mut VecDeque<PendingWrite>, now: Instant
 fn poll_timeout(
     pending: &VecDeque<PendingWrite>,
     history_compaction_deadline: Option<Instant>,
+    output_deadline: Option<Instant>,
     now: Instant,
 ) -> libc::c_int {
     let input_timeout = match pending.front() {
@@ -357,10 +427,18 @@ fn poll_timeout(
             .max(1)
             .min(libc::c_int::MAX as u128) as libc::c_int
     });
-    match (input_timeout, history_timeout) {
-        (-1, timeout) | (timeout, -1) => timeout,
-        (input, history) => input.min(history),
-    }
+    let output_timeout = output_deadline.map_or(-1, |deadline| {
+        deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .max(1)
+            .min(libc::c_int::MAX as u128) as libc::c_int
+    });
+    [input_timeout, history_timeout, output_timeout]
+        .into_iter()
+        .filter(|timeout| *timeout >= 0)
+        .min()
+        .unwrap_or(-1)
 }
 
 fn write_pending(fd: RawFd, pending: &mut VecDeque<PendingWrite>) -> io::Result<()> {
@@ -404,19 +482,25 @@ enum ReadState {
     Eof,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_available(
     fd: RawFd,
     buffer: &mut [u8],
+    resume_scratch: &mut Vec<u8>,
     engine: &Arc<Mutex<dyn VtEngine>>,
     content_revision: &AtomicU64,
-) -> io::Result<ReadState> {
+    resume: &Mutex<crate::terminal::program_resume::ProgramResume>,
+    resume_pending: &AtomicBool,
+) -> io::Result<(ReadState, bool)> {
     let mut budget = IO_BUDGET;
     let mut read_any = false;
     let mut advanced_any = false;
     let mut state = ReadState::Data;
+    resume_scratch.clear();
     // One actor exclusively advances this engine. Hold its lock across the
     // bounded nonblocking drain so a burst does not pay one mutex round trip
-    // and one revision update per kernel read.
+    // and one revision update per kernel read, then release it before taking
+    // the resume mutex.
     let mut terminal = engine.lock().ok();
     while budget > 0 {
         let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len().min(budget)) };
@@ -451,13 +535,17 @@ fn read_available(
             terminal.advance(&buffer[..count]);
             advanced_any = true;
         }
+        resume_scratch.extend_from_slice(&buffer[..count]);
         read_any = true;
         budget -= count;
     }
     if advanced_any {
         content_revision.fetch_add(1, Ordering::Release);
     }
-    Ok(state)
+    drop(terminal);
+    let resume_wake = !resume_scratch.is_empty()
+        && crate::terminal::program_resume::ingest_and_arm(resume, resume_pending, resume_scratch);
+    Ok((state, resume_wake))
 }
 
 #[cfg(test)]
@@ -543,10 +631,14 @@ mod tests {
     fn history_maintenance_deadline_only_arms_poll_while_pending() {
         let pending = VecDeque::new();
         let now = Instant::now();
-        assert_eq!(poll_timeout(&pending, None, now), -1);
+        assert_eq!(poll_timeout(&pending, None, None, now), -1);
         assert_eq!(
-            poll_timeout(&pending, Some(now + HISTORY_COMPACTION_QUIET), now),
+            poll_timeout(&pending, Some(now + HISTORY_COMPACTION_QUIET), None, now),
             HISTORY_COMPACTION_QUIET.as_millis() as libc::c_int
+        );
+        assert_eq!(
+            poll_timeout(&pending, None, Some(now + Duration::from_millis(150)), now),
+            150
         );
     }
 

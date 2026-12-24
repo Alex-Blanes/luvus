@@ -32,6 +32,10 @@ pub struct Config {
     pub version: u32,
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Opt-in switch between two chosen themes when the host appearance
+    /// changes. Disabled by default, so a probe never replaces a manual theme.
+    #[serde(default)]
+    pub theme_follow: ThemeFollowConfig,
     /// UI language code (docs/21) — `"en"` (default) or any `i18n::LANGS` code.
     #[serde(default = "default_lang")]
     pub language: String,
@@ -60,6 +64,11 @@ pub struct Config {
     /// Disabled by default because nested clients compete for terminal input.
     #[serde(default)]
     pub allow_nested: bool,
+    /// Draw direct Kitty graphics in terminal panes. Off until the user opts
+    /// in. The host is still probed; images stay hidden and child graphics
+    /// queries are not acknowledged while this is false.
+    #[serde(default)]
+    pub kitty_graphics: bool,
     /// Check this fork's release feed in the background for a newer build, and
     /// upstream's for a release worth merging, showing an indicator by the
     /// version number. Two periodic `curl`/`wget` GETs; on by default, toggled in
@@ -153,18 +162,38 @@ pub struct Config {
     pub bars: BarConfig,
 }
 
+/// Host light/dark theme names used only while `auto_switch` is true.
+/// Empty or unknown names fail closed and leave the manual theme in place.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThemeFollowConfig {
+    #[serde(default)]
+    pub auto_switch: bool,
+    #[serde(default)]
+    pub dark: String,
+    #[serde(default)]
+    pub light: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SessionConfig {
     /// Persist each pane's visible terminal screen in `session.json` so it can
     /// be replayed immediately while the restored PTY starts.
     #[serde(default = "yes")]
     pub persist_pane_screen: bool,
+    /// Windows stays opt-in pending native end-to-end verification.
+    #[serde(default = "program_resume_default")]
+    pub program_resume: bool,
+}
+
+fn program_resume_default() -> bool {
+    !cfg!(windows)
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             persist_pane_screen: true,
+            program_resume: program_resume_default(),
         }
     }
 }
@@ -559,6 +588,7 @@ impl Default for Config {
         Config {
             version: CONFIG_VERSION,
             theme: default_theme(),
+            theme_follow: ThemeFollowConfig::default(),
             language: default_lang(),
             shell: default_shell_choice(),
             sidebar_width: default_sidebar_width(),
@@ -567,6 +597,7 @@ impl Default for Config {
             notifications: NotifyConfig::default(),
             session: SessionConfig::default(),
             allow_nested: false,
+            kitty_graphics: false,
             check_updates: true,
             auto_update: true,
             resume_launch_flags: false,
@@ -1034,6 +1065,7 @@ mod tests {
     fn defaults_and_roundtrip() {
         let c = Config::default();
         assert!(!c.allow_nested);
+        assert!(!c.kitty_graphics);
         assert_eq!(c.commander_working_policy, CommanderWorkingPolicy::AutoSend);
         assert_eq!(c.theme, "quattro-rally");
         assert!(c.layout.show_titles);
@@ -1046,6 +1078,7 @@ mod tests {
         let from_empty: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty.theme, "quattro-rally");
         assert!(!from_empty.allow_nested);
+        assert!(!from_empty.kitty_graphics);
         assert_eq!(
             from_empty.commander_working_policy,
             CommanderWorkingPolicy::AutoSend
@@ -1059,6 +1092,7 @@ mod tests {
             from_empty.session.persist_pane_screen,
             "existing configs retain instant pane-screen restore"
         );
+        assert_eq!(from_empty.session.program_resume, !cfg!(windows));
         assert!(
             from_empty.direct_keybindings.is_empty(),
             "existing configs do not gain input-stealing direct shortcuts"

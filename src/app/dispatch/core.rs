@@ -276,6 +276,20 @@ impl App {
                 format!("theme `{}` is not installed", next.theme),
             ));
         }
+        for (field, name) in [
+            ("theme_follow.dark", next.theme_follow.dark.as_str()),
+            ("theme_follow.light", next.theme_follow.light.as_str()),
+        ] {
+            if next.theme_follow.auto_switch
+                && !name.is_empty()
+                && self.theme_registry.get(name).is_none()
+            {
+                return Err((
+                    "invalid_request".to_string(),
+                    format!("{field} `{name}` is not installed"),
+                ));
+            }
+        }
         let theme = self.theme_registry.theme_or_default(&next.theme);
         let sidebars = Sidebars::from_config(&next.sidebars());
         let keymap = keys::build_keymap(&next.keybindings);
@@ -283,6 +297,7 @@ impl App {
         let history_budget = next.scrollback_bytes();
         self.set_effective_theme(&next.theme, theme);
         self.catalog = crate::i18n::by_code(&next.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(self.catalog.image_hidden);
         self.prefix = prefix;
         self.keymap = keymap;
         self.direct_keymap = direct_keymap;
@@ -296,7 +311,34 @@ impl App {
         for pane in self.panes.values() {
             pane.set_history_budget(history_budget);
         }
+        let resume_turning_off = !next.session.program_resume;
+        let resume_was_enabled = self.config.session.program_resume;
+        let resume_had_hints = self.panes.values().any(|pane| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.command().is_some())
+        });
+        crate::terminal::program_resume::set_enabled(next.session.program_resume);
+        if resume_turning_off {
+            let mut cleanup = Vec::new();
+            self.resume_watches.clear();
+            for pane in self.panes.values() {
+                if let Ok(mut resume) = pane.resume().lock() {
+                    cleanup.extend(resume.clear_reports());
+                }
+            }
+            crate::terminal::program_resume::remove_resume_paths(&cleanup);
+            if resume_was_enabled || resume_had_hints {
+                self.session_dirty = true;
+                self.persist_session_now = true;
+            }
+        }
         self.config = next;
+        self.refresh_host_draw();
+        if let Some(colors) = self.host_terminal_colors.clone() {
+            self.apply_terminal_colors(&colors);
+        }
         self.changelog_rows = None;
         if let Some(patch) = persist_patch {
             self.persist_config_patch(patch);

@@ -194,11 +194,35 @@ pub struct RenderCell {
 
 pub type LinkedCellVisitor<'a> = dyn FnMut(u16, u16, &str, RenderCell, Option<&str>) + 'a;
 
+/// Child-requested hardware cursor. The focused pane's appearance is what the
+/// display client draws; a block is only the default until the child says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct CursorAppearance {
+    pub shape: CursorShape,
+    /// `true` asks the host terminal to blink. That is the breathing bar
+    /// pi-autosuggestions requests with DECSCUSR 5.
+    pub blinking: bool,
+    /// OSC 12 color as `0xRRGGBB`. `None` keeps the terminal's own cursor color.
+    pub color: Option<u32>,
+    /// `false` until the child sends DECSCUSR or OSC 50. An unset steady block
+    /// is the host terminal's default, not an explicit DECSCUSR 2.
+    pub explicit: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
     pub visible: bool,
+    pub appearance: CursorAppearance,
 }
 
 /// One owned terminal cell captured at a render boundary. Ordinary cells keep
@@ -252,7 +276,8 @@ pub struct DamageSnapshot {
     pub rows: Vec<DamageRow>,
 }
 
-/// Visible rows occupied by Codex's composer, including its blank padding rows.
+/// Visible rows occupied by Codex's composer, including its blank or ruled
+/// padding rows.
 /// Luvus uses this geometry only for the optional theme-aware composer frame;
 /// the terminal engine remains responsible for recognizing the live grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +382,16 @@ pub trait VtEngine: Send {
     }
 
     fn history_maintenance_pending(&self) -> bool {
+        false
+    }
+
+    /// One-shot parser deadline; no idle polling when absent.
+    fn output_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    /// Commit timed-out synchronized output. True means screen content changed.
+    fn expire_output(&mut self, _now: std::time::Instant) -> bool {
         false
     }
 
@@ -624,6 +659,35 @@ pub trait VtEngine: Send {
     /// Dump the visible screen as ANSI so it can be replayed into a fresh
     /// engine on restore (session persistence). Trailing blanks are trimmed.
     fn snapshot_ansi(&self) -> String;
+
+    /// Whether this pane currently holds Kitty image placements.
+    fn has_kitty_graphics(&self) -> bool {
+        false
+    }
+
+    /// Placements visible in the current viewport, clipped later by the pane
+    /// rectangle. `cell_*_px` sizes rows and columns when the child omitted them.
+    fn kitty_visible_placements(
+        &self,
+        _cell_width_px: u16,
+        _cell_height_px: u16,
+    ) -> Vec<crate::terminal::kitty_graphics::VisiblePlacement> {
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    fn host_graphics_ready(&self) -> bool {
+        false
+    }
+
+    /// Test override for the shared foreground runtime geometry.
+    #[cfg(test)]
+    fn set_runtime_cell_pixels(&mut self, _width: u16, _height: u16) {}
+
+    /// Images this pane still stores, including ones scrolled out of view.
+    fn retained_kitty_images(&self) -> Vec<(u32, u64)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

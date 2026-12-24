@@ -274,10 +274,7 @@ impl App {
 
     /// Put a closed workspace at the top of Pinned.
     pub(super) fn keep_pinned_closed(&mut self, name: String, cwd: PathBuf) {
-        self.pinned_closed_workspaces
-            .retain(|w| !same_path(&w.cwd, &cwd));
-        self.pinned_closed_workspaces
-            .insert(0, ClosedWorkspace { name, cwd });
+        remember_pinned_closed(&mut self.pinned_closed_workspaces, name, cwd);
         self.session_dirty = true;
         self.persist_session_now = true;
     }
@@ -292,6 +289,16 @@ impl App {
         self.session_dirty = true;
         Some(self.pinned_closed_workspaces.remove(i))
     }
+}
+
+/// Also used by the snapshot taken while a close waits for its save.
+pub(crate) fn remember_pinned_closed(
+    pinned: &mut Vec<ClosedWorkspace>,
+    name: String,
+    cwd: PathBuf,
+) {
+    pinned.retain(|w| !same_path(&w.cwd, &cwd));
+    pinned.insert(0, ClosedWorkspace { name, cwd });
 }
 
 fn when_label(at: SystemTime, now: SystemTime, zone: &jiff::tz::TimeZone, cat: &Catalog) -> String {
@@ -429,6 +436,23 @@ mod tests {
             app.pinned_closed_workspaces
         );
         assert_eq!(restored.hidden_history_paths, app.hidden_history_paths);
+    }
+
+    /// A close that waits for its save (an OSC 7577 command to forget) is written
+    /// before the workspace goes; that snapshot must already know the pin.
+    #[test]
+    fn a_pinned_close_waiting_for_its_save_is_saved_as_pinned() {
+        let _env = crate::persist::test_env("ws-drawers-pending-close");
+        let mut app = app();
+        app.workspaces[0].pinned = true;
+        let (id, cwd) = (app.layout().focus, app.workspaces[0].cwd.clone());
+        app.panes[&id].resume().lock().unwrap().may_be_saved = true;
+        app.close_workspace(0);
+        assert!(app.closing_panes().contains(&id), "the close is waiting");
+        assert!(app.pinned_closed_workspaces.is_empty());
+        let snap = crate::persist::snapshot(&app);
+        assert_eq!(snap.pinned_closed_workspaces[0].cwd, cwd);
+        app.drain_io_jobs();
     }
 
     #[test]
