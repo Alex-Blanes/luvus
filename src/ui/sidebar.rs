@@ -712,7 +712,26 @@ fn draw_workspaces_dock(
     (ws_rects, new_ws_rect)
 }
 
-type WsDrawers = Vec<(WsDrawer, Vec<(String, PathBuf)>, bool)>;
+struct WsDrawerRow {
+    name: String,
+    cwd: PathBuf,
+    conversations: Vec<crate::agent::SessionInfo>,
+    /// Whether its conversations are listed; never with none to list.
+    unfolded: bool,
+}
+
+impl WsDrawerRow {
+    /// Items it takes: itself and the conversations it lists.
+    fn items(&self) -> usize {
+        1 + if self.unfolded {
+            self.conversations.len()
+        } else {
+            0
+        }
+    }
+}
+
+type WsDrawers = Vec<(WsDrawer, Vec<WsDrawerRow>, bool)>;
 
 /// The WORKSPACES drawers that have rows: each with its rows and whether it is
 /// open. An empty drawer is not drawn at all.
@@ -720,7 +739,19 @@ fn ws_drawers(app: &App) -> WsDrawers {
     WsDrawer::ALL
         .into_iter()
         .filter_map(|d| {
-            let rows = app.ws_drawer_rows(d);
+            let rows: Vec<WsDrawerRow> = app
+                .ws_drawer_rows(d)
+                .into_iter()
+                .map(|(name, cwd)| {
+                    let conversations = app.ws_conversations_in(&cwd);
+                    WsDrawerRow {
+                        unfolded: !conversations.is_empty() && app.ws_conversations_unfolded(&cwd),
+                        name,
+                        cwd,
+                        conversations,
+                    }
+                })
+                .collect();
             (!rows.is_empty()).then(|| (d, rows, !app.ws_drawer_folded(d)))
         })
         .collect()
@@ -730,7 +761,11 @@ fn ws_drawer_rows_needed(drawers: &WsDrawers, stride: u16) -> u16 {
     drawers
         .iter()
         .map(|(_, rows, open)| {
-            let items = if *open { rows.len() } else { 0 };
+            let items = if *open {
+                rows.iter().map(WsDrawerRow::items).sum()
+            } else {
+                0
+            };
             1 + u16::try_from(items)
                 .unwrap_or(u16::MAX)
                 .saturating_mul(stride)
@@ -740,7 +775,8 @@ fn ws_drawer_rows_needed(drawers: &WsDrawers, stride: u16) -> u16 {
 
 /// Draw the Pinned/History drawers from `y` down to `bottom`: a fold header
 /// (`▾ Pinned 2`), then one row per closed workspace with its buttons at the
-/// right (`☆` pin, `×` remove). Records every clickable cell.
+/// right (`☆` pin, `×` remove). A row with old conversations starts with the
+/// chevron that lists them under it. Records every clickable cell.
 #[allow(clippy::too_many_arguments)]
 fn draw_ws_drawers(
     f: &mut RenderTarget,
@@ -780,7 +816,21 @@ fn draw_ws_drawers(
         if !open {
             continue;
         }
-        for (name, cwd) in rows {
+        // The drawer has no scroll: when an unfolded row's conversations would
+        // end below the bottom, the rows above it make room.
+        let skip = rows.iter().position(|r| r.unfolded).map_or(0, |i| {
+            let room = usize::from(bottom.saturating_sub(y) / stride);
+            (0..i)
+                .find(|&k| rows[k..=i].iter().map(WsDrawerRow::items).sum::<usize>() <= room)
+                .unwrap_or(i)
+        });
+        for row in rows.into_iter().skip(skip) {
+            let WsDrawerRow {
+                name,
+                cwd,
+                conversations,
+                unfolded,
+            } = row;
             if y.saturating_add(stride) > bottom {
                 return;
             }
@@ -793,7 +843,11 @@ fn draw_ws_drawers(
                     name: &name,
                     branch: None,
                     path: &short_path(&cwd, u16::MAX),
-                    dot: if drawer == WsDrawer::Pinned {
+                    dot: if unfolded {
+                        "▾"
+                    } else if !conversations.is_empty() {
+                        "▸"
+                    } else if drawer == WsDrawer::Pinned {
                         "★"
                     } else {
                         "·"
@@ -814,6 +868,13 @@ fn draw_ws_drawers(
                     selected_bg: t.surface1,
                 },
             );
+            // Before the row's own cell, which it overlaps.
+            if !conversations.is_empty() {
+                app.ws_drawer_rects.push((
+                    WsDrawerHit::Unfold(cwd.clone()),
+                    Rect::new(area.x, y, 4.min(text_w), stride),
+                ));
+            }
             app.ws_drawer_rects.push((
                 WsDrawerHit::Open(cwd.clone()),
                 Rect::new(area.x, y, text_w, stride),
@@ -824,7 +885,11 @@ fn draw_ws_drawers(
                 WsDrawerHit::Remove(drawer, cwd.clone()),
             )];
             if drawer == WsDrawer::History {
-                buttons.push((area.right().saturating_sub(4), "☆", WsDrawerHit::Pin(cwd)));
+                buttons.push((
+                    area.right().saturating_sub(4),
+                    "☆",
+                    WsDrawerHit::Pin(cwd.clone()),
+                ));
             }
             for (x, glyph, hit) in buttons {
                 if x > area.x + 2 {
@@ -835,8 +900,67 @@ fn draw_ws_drawers(
                 }
             }
             y += stride;
+            if !unfolded {
+                continue;
+            }
+            for s in conversations {
+                if y.saturating_add(stride) > bottom {
+                    return;
+                }
+                let lines = ws_conversation_lines(app, &s, cw.saturating_sub(2), stride, t);
+                for (i, line) in (0..stride).zip(&lines) {
+                    f.buffer_mut()
+                        .set_line(cx + 2, y + i, line, cw.saturating_sub(2));
+                }
+                app.ws_drawer_rects.push((
+                    WsDrawerHit::Resume(cwd.clone(), s.session_id),
+                    Rect::new(area.x, y, area.width, stride),
+                ));
+                y += stride;
+            }
         }
     }
+}
+
+/// One conversation under a drawer row: `claude · "title"   when` on one line,
+/// or the title over `claude · when` where rows take two (Show Paths).
+fn ws_conversation_lines(
+    app: &App,
+    s: &crate::agent::SessionInfo,
+    width: u16,
+    stride: u16,
+    t: &Theme,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let when = app.ws_conversation_when(s);
+    let title = app.ws_conversation_title(s);
+    let quoted = |title: &str, room: usize| {
+        format!("\"{}\"", crate::ui::truncate(title, room.saturating_sub(2)))
+    };
+    let (main, dim) = (Style::new().fg(t.subtext0), Style::new().fg(t.overlay0));
+    if stride > 1 {
+        let (first, second) = match title {
+            Some(title) => (quoted(title, width), format!("{} · {when}", s.agent)),
+            None => (s.agent.clone(), when),
+        };
+        return vec![
+            Line::from(Span::styled(first, main)),
+            Line::from(Span::styled(crate::ui::truncate(&second, width), dim)),
+        ];
+    }
+    let when_w = crate::ui::display_width(&when);
+    let room = width.saturating_sub(when_w + 2);
+    let agent = title.map_or_else(|| s.agent.clone(), |_| format!("{} · ", s.agent));
+    let title = title.map_or_else(String::new, |title| {
+        quoted(title, room.saturating_sub(crate::ui::display_width(&agent)))
+    });
+    let used = crate::ui::display_width(&agent) + crate::ui::display_width(&title);
+    vec![Line::from(vec![
+        Span::styled(agent, dim),
+        Span::styled(title, main),
+        Span::raw(" ".repeat(width.saturating_sub(used + when_w))),
+        Span::styled(when, dim),
+    ])]
 }
 
 /// The AGENTS dock: live agents then the on-disk resumable-session history as
@@ -2407,6 +2531,98 @@ mod tests {
         let buf = draw(&mut app);
         assert!(has(&buf, "▸ History  1"));
         assert!(!has(&buf, "· keeper"));
+    }
+
+    #[test]
+    fn a_history_row_unfolds_into_its_old_conversations() {
+        let _env = crate::persist::test_env("ws-drawers-conversations");
+        let with = crate::persist::config_dir().join("with");
+        std::fs::create_dir_all(&with).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.sidebars.left.docks = vec![crate::app::DockKind::Workspaces];
+        app.sidebars.left.width = 48;
+        app.config.layout.workspace_paths = false;
+        app.closed_workspace_paths = vec![with.clone(), "/tmp/without".into()];
+        app.collapsed_docks
+            .insert(WsDrawer::History.fold_id().to_string());
+        let sess = |id: &str, agent: &str| crate::agent::SessionInfo {
+            agent: agent.into(),
+            session_id: id.into(),
+            cwd: with.clone(),
+            updated: std::time::SystemTime::UNIX_EPOCH,
+        };
+        app.set_ws_conversations_for_test(
+            &with,
+            vec![
+                (sess("a", "claude"), Some("icono de la app")),
+                (sess("b", "codex"), None),
+            ],
+        );
+        let draw = |app: &mut App, height: u16| -> Vec<String> {
+            let mut term = Terminal::new(TestBackend::new(120, height)).unwrap();
+            let buf = term
+                .draw(|f| crate::ui::render(f, app))
+                .unwrap()
+                .buffer
+                .clone();
+            (0..height)
+                .map(|r| (0..48).map(|c| buf[(c, r)].symbol()).collect())
+                .collect()
+        };
+        let row = |rows: &[String], needle: &str| rows.iter().position(|r| r.contains(needle));
+        let click = |app: &mut App, x: u16, y: usize| {
+            app.handle_event(AppEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y as u16,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        // Only the folder with conversations gets a chevron, and they start hidden.
+        let rows = draw(&mut app, 40);
+        let at = row(&rows, "▸ with").expect("a chevron");
+        assert!(row(&rows, "· without").is_some(), "{rows:#?}");
+        assert!(row(&rows, "icono").is_none());
+
+        click(&mut app, 2, at);
+        let rows = draw(&mut app, 40);
+        assert!(rows[at].contains("▾ with"));
+        assert!(rows[at + 1].contains("    claude · \"icono de la app\"  "));
+        assert!(rows[at + 1].contains("Jan 1 1970"));
+        assert!(rows[at + 2].contains("    codex  "), "no title, no quotes");
+        assert!(app
+            .ws_drawer_rects
+            .iter()
+            .any(|(hit, r)| usize::from(r.y) == at + 2
+                && *hit == WsDrawerHit::Resume(with.clone(), "b".into())));
+
+        // Where rows show their path too, a conversation takes two lines, and
+        // the title is cut to a narrow sidebar inside its quotes.
+        app.config.layout.workspace_paths = true;
+        app.sidebars.left.width = 20;
+        let rows = draw(&mut app, 40);
+        let at = row(&rows, "▾ with").unwrap();
+        assert!(rows[at + 2].contains("    \"icono de la …\""), "{rows:#?}");
+        assert!(rows[at + 3].contains("    claude · Jan"));
+
+        // On a short sidebar the rows above make room for the conversations.
+        app.config.layout.workspace_paths = false;
+        app.closed_workspace_paths
+            .extend((0..8).map(|i| format!("/tmp/later-{i}").into()));
+        assert!(row(&draw(&mut app, 40), "later-7").is_some());
+        let rows = draw(&mut app, 14);
+        assert!(row(&rows, "later-7").is_none());
+        assert!(row(&rows, "▾ with").is_some(), "{rows:#?}");
+        assert!(row(&rows, "codex").is_some(), "{rows:#?}");
+
+        // The name still opens the folder with a plain shell.
+        let rows = draw(&mut app, 40);
+        let at = row(&rows, "▾ with").unwrap();
+        click(&mut app, 8, at);
+        assert_eq!(app.ws().cwd, with);
+        assert!(app.status[&app.layout().focus].agent_session.is_none());
     }
 
     /// A click on the bar must land the thumb where it was clicked — i.e.

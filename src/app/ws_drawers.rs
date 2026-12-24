@@ -4,15 +4,25 @@
 //! History is a view of the session's `closed_workspace_paths`, Pinned is
 //! `pinned_closed_workspaces`. The server renders the sidebar, so none of this
 //! crosses the client protocol.
+//!
+//! A row whose folder holds old agent conversations unfolds to list them, and
+//! clicking one reopens the workspace resuming it. They are read from disk on a
+//! worker, and only for the rows of an unfolded drawer.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::{ws_name, App};
+use crate::agent::SessionInfo;
+use crate::i18n::Catalog;
 use crate::persist::ClosedWorkspace;
 use crate::platform::same_path;
 
 /// Rows the History drawer shows at most.
 pub(crate) const WS_HISTORY_MAX: usize = 10;
+/// Conversations listed under one row at most.
+const WS_CONVERSATIONS_MAX: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WsDrawer {
@@ -38,11 +48,147 @@ impl WsDrawer {
 pub enum WsDrawerHit {
     Toggle(WsDrawer),
     Open(PathBuf),
+    /// Fold or unfold a row's conversations.
+    Unfold(PathBuf),
+    /// Reopen the folder resuming that session id.
+    Resume(PathBuf, String),
     Pin(PathBuf),
     Remove(WsDrawer, PathBuf),
 }
 
+/// The old conversations of the folders in the drawers, as last read from disk.
+#[derive(Default)]
+pub(crate) struct WsConversations {
+    by_folder: HashMap<PathBuf, Vec<SessionInfo>>,
+    titles: HashMap<String, String>,
+    /// The local time zone, looked up by the scan so drawing never does.
+    zone: Option<jiff::tz::TimeZone>,
+    /// The one row showing its conversations.
+    unfolded: Option<PathBuf>,
+    /// Folders of the last scan; a different set on screen asks for another.
+    scanned: Vec<PathBuf>,
+    inflight: bool,
+}
+
 impl App {
+    /// Read the conversations of the folders in the unfolded drawers, on a
+    /// worker, when those folders are not the ones already read.
+    pub(super) fn scan_ws_conversations(&mut self, clients_attached: bool) {
+        if !clients_attached || self.ws_conversations.inflight {
+            return;
+        }
+        let folders: Vec<PathBuf> = WsDrawer::ALL
+            .into_iter()
+            .filter(|drawer| !self.ws_drawer_folded(*drawer))
+            .flat_map(|drawer| self.ws_drawer_rows(drawer))
+            .map(|(_, folder)| folder)
+            .collect();
+        if folders == self.ws_conversations.scanned {
+            return;
+        }
+        if folders.is_empty() {
+            self.ws_conversations.scanned.clear();
+            return;
+        }
+        let wanted = folders.clone();
+        let started = self.io_jobs.submit_parallel(self.app_tx.clone(), move |_| {
+            let (by_folder, titles) = crate::agent::conversations(&wanted, WS_CONVERSATIONS_MAX);
+            let zone = jiff::tz::TimeZone::system();
+            Box::new(move |app| {
+                let state = &mut app.ws_conversations;
+                state.by_folder = by_folder;
+                state.titles = titles;
+                state.zone = Some(zone);
+                state.inflight = false;
+                true
+            })
+        });
+        if started.is_ok() {
+            self.ws_conversations.scanned = folders;
+            self.ws_conversations.inflight = true;
+        }
+    }
+
+    /// A row's conversations, newest first, without those running in a pane.
+    pub(crate) fn ws_conversations_in(&self, folder: &Path) -> Vec<SessionInfo> {
+        let Some(found) = self.ws_conversations.by_folder.get(folder) else {
+            return Vec::new();
+        };
+        let live = self.live_session_ids(found);
+        found
+            .iter()
+            .filter(|s| !live.contains(&s.session_id))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ws_conversations_for_test(
+        &mut self,
+        folder: &Path,
+        found: Vec<(SessionInfo, Option<&str>)>,
+    ) {
+        for (session, title) in &found {
+            if let Some(title) = title {
+                self.ws_conversations
+                    .titles
+                    .insert(session.session_id.clone(), title.to_string());
+            }
+        }
+        let sessions = found.into_iter().map(|(session, _)| session).collect();
+        self.ws_conversations
+            .by_folder
+            .insert(folder.into(), sessions);
+    }
+
+    pub(crate) fn ws_conversations_unfolded(&self, folder: &Path) -> bool {
+        self.ws_conversations.unfolded.as_deref() == Some(folder)
+    }
+
+    pub(crate) fn ws_conversation_title(&self, s: &SessionInfo) -> Option<&str> {
+        self.agent_row_title_for_session(&s.agent, &s.session_id)
+            .or_else(|| {
+                self.ws_conversations
+                    .titles
+                    .get(&s.session_id)
+                    .or_else(|| self.session_titles.get(&s.session_id))
+                    .map(String::as_str)
+            })
+    }
+
+    /// When a conversation was last active, in local time: `19:40`,
+    /// `yesterday 19:40`, `Dec 8`, `Dec 8 2025`.
+    pub(crate) fn ws_conversation_when(&self, s: &SessionInfo) -> String {
+        let zone = self.ws_conversations.zone.as_ref();
+        when_label(
+            s.updated,
+            SystemTime::now(),
+            zone.unwrap_or(&jiff::tz::TimeZone::UTC),
+            self.catalog,
+        )
+    }
+
+    /// Reopen `folder` with its first pane resuming that conversation.
+    fn resume_ws_conversation(&mut self, folder: PathBuf, session_id: &str) {
+        // Gone when it went live, or the folder was opened, since the last frame.
+        let Some(s) = self
+            .ws_conversations_in(&folder)
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .filter(|_| !self.workspaces.iter().any(|w| same_path(&w.cwd, &folder)))
+        else {
+            return;
+        };
+        let Some(resume) = crate::agent::resume_command(&s.agent, &s.session_id) else {
+            return;
+        };
+        self.sidebar_focus = None;
+        if self.create_workspace_at_with_focus(folder.clone(), true, Some(&resume)) {
+            crate::persist::remember_workspace(&folder);
+            self.bind_resumed(self.layout().focus, &s);
+        }
+    }
+
     /// A drawer's rows as `(name, folder)`, newest first.
     pub(crate) fn ws_drawer_rows(&self, drawer: WsDrawer) -> Vec<(String, PathBuf)> {
         match drawer {
@@ -92,6 +238,15 @@ impl App {
                 self.sidebar_focus = None;
                 self.open_workspace_at(path);
             }
+            WsDrawerHit::Unfold(path) => {
+                let state = &mut self.ws_conversations;
+                state.unfolded = (state.unfolded.as_ref() != Some(&path)).then_some(path);
+                // Read again: what is listed may have moved on outside luvus.
+                state.scanned.clear();
+            }
+            WsDrawerHit::Resume(path, session_id) => {
+                self.resume_ws_conversation(path, &session_id);
+            }
             WsDrawerHit::Pin(path) => {
                 let name = ws_name(&path);
                 self.keep_pinned_closed(name, path);
@@ -136,6 +291,28 @@ impl App {
             .position(|w| same_path(&w.cwd, cwd))?;
         self.session_dirty = true;
         Some(self.pinned_closed_workspaces.remove(i))
+    }
+}
+
+fn when_label(at: SystemTime, now: SystemTime, zone: &jiff::tz::TimeZone, cat: &Catalog) -> String {
+    let local = |time| {
+        jiff::Timestamp::try_from(time).map(|instant| instant.to_zoned(zone.clone()).datetime())
+    };
+    let (Ok(at), Ok(now)) = (local(at), local(now)) else {
+        return String::new();
+    };
+    let clock = format!("{:02}:{:02}", at.hour(), at.minute());
+    if at.date() == now.date() {
+        return clock;
+    }
+    if now.date().yesterday().is_ok_and(|day| day == at.date()) {
+        return format!("{} {clock}", cat.ws_yesterday);
+    }
+    let day = cat.ws_day_of_month[at.month() as usize - 1].replace("{d}", &at.day().to_string());
+    if at.year() == now.year() {
+        day
+    } else {
+        format!("{day} {}", at.year())
     }
 }
 
@@ -252,5 +429,119 @@ mod tests {
             app.pinned_closed_workspaces
         );
         assert_eq!(restored.hidden_history_paths, app.hidden_history_paths);
+    }
+
+    #[test]
+    fn when_label_reads_as_people_say_it() {
+        let at = |text: &str| SystemTime::from(text.parse::<jiff::Timestamp>().unwrap());
+        // A fixed +01:00, so 23:30Z already belongs to the next local day.
+        let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(1));
+        let es = crate::i18n::by_code("es");
+        let when = |text: &str| when_label(at(text), at("2026-12-24T10:00:00Z"), &zone, es);
+        assert_eq!(when("2026-12-24T08:05:00Z"), "09:05");
+        assert_eq!(when("2026-12-22T23:30:00Z"), "ayer 00:30");
+        assert_eq!(when("2026-12-22T18:40:00Z"), "22 dic");
+        assert_eq!(when("2025-12-08T18:40:00Z"), "8 dic 2025");
+        for code in crate::i18n::LANGS {
+            let cat = crate::i18n::by_code(code);
+            assert!(!cat.ws_yesterday.is_empty());
+            assert!(cat.ws_day_of_month.iter().all(|m| m.contains("{d}")));
+        }
+    }
+
+    /// Restores `$CLAUDE_CONFIG_DIR`; the caller holds `test_env`'s lock.
+    struct ClaudeDir(Option<std::ffi::OsString>);
+    impl Drop for ClaudeDir {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(dir) => std::env::set_var("CLAUDE_CONFIG_DIR", dir),
+                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_workspace_reopens_resuming_an_old_conversation() {
+        let _env = crate::persist::test_env("ws-drawers-resume");
+        let _claude = ClaudeDir(std::env::var_os("CLAUDE_CONFIG_DIR"));
+        let store = crate::persist::config_dir().join("claude");
+        std::env::set_var("CLAUDE_CONFIG_DIR", &store);
+        let work = dir("resume");
+        #[cfg(unix)]
+        let work = work.canonicalize().unwrap();
+        let encoded = work
+            .to_string_lossy()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        let project = store.join("projects").join(encoded);
+        std::fs::create_dir_all(&project).unwrap();
+        for id in ["one", "two"] {
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                format!("{{\"type\":\"ai-title\",\"aiTitle\":\"title {id}\"}}\n"),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        // The resumed command is typed into a shell that ignores it.
+        #[cfg(unix)]
+        {
+            app.config.shell = "/bin/cat".into();
+        }
+        app.keep_pinned_closed("mine".into(), work.clone());
+        let scan = |app: &mut App| {
+            app.scan_ws_conversations(true);
+            assert!(app.ws_conversations.inflight, "a scan started");
+            while app.ws_conversations.inflight {
+                app.handle_event(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+            }
+        };
+        app.scan_ws_conversations(false);
+        assert!(!app.ws_conversations.inflight, "nobody is looking");
+        scan(&mut app);
+        app.scan_ws_conversations(true);
+        assert!(
+            !app.ws_conversations.inflight,
+            "the same rows are not read again"
+        );
+
+        let found = app.ws_conversations_in(&work);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            app.ws_conversation_title(&found[0]),
+            Some(format!("title {}", found[0].session_id).as_str())
+        );
+
+        // Unfolding reads them again; unfolding the same row twice folds it.
+        app.click_ws_drawer(WsDrawerHit::Unfold(work.clone()));
+        assert!(app.ws_conversations_unfolded(&work));
+        scan(&mut app);
+        app.click_ws_drawer(WsDrawerHit::Unfold(work.clone()));
+        assert!(!app.ws_conversations_unfolded(&work));
+
+        // One already running in a pane is neither listed nor resumed again.
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent_session = Some(crate::app::AgentSession {
+            agent: "claude".into(),
+            session_id: "two".into(),
+        });
+        assert_eq!(app.ws_conversations_in(&work).len(), 1);
+        let open = app.workspaces.len();
+        app.click_ws_drawer(WsDrawerHit::Resume(work.clone(), "two".into()));
+        assert_eq!(app.workspaces.len(), open);
+
+        // Even when resumed sessions go to the active workspace, this one
+        // reopens its own, with the name and the pin it had.
+        app.config.layout.resume_in_new_workspace = false;
+        app.click_ws_drawer(WsDrawerHit::Resume(work.clone(), "one".into()));
+        assert_eq!(app.workspaces.len(), open + 1);
+        let ws = app.ws();
+        assert_eq!((ws.name.as_str(), ws.pinned), ("mine", true));
+        assert_eq!((&ws.cwd, ws.tabs.len()), (&work, 1));
+        let status = &app.status[&app.layout().focus];
+        assert_eq!(status.agent, "claude");
+        assert_eq!(status.agent_session.as_ref().unwrap().session_id, "one");
+        assert!(app.ws_drawer_rows(WsDrawer::Pinned).is_empty());
     }
 }

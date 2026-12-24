@@ -948,7 +948,7 @@ impl App {
                 // Report a failed open instead of answering with the
                 // *previously* active node, which read as success and left
                 // the caller (and the user) looking at the wrong folder.
-                None if !self.create_workspace_at_with_focus(path.clone(), focus) => {
+                None if !self.create_workspace_at_with_focus(path.clone(), focus, None) => {
                     return Err((
                         "spawn_failed".to_string(),
                         format!(
