@@ -2703,6 +2703,8 @@ pub struct App {
     pub(crate) pinned_closed_workspaces: Vec<persist::ClosedWorkspace>,
     /// Closed roots the user hid from the History drawer (still closed).
     pub(crate) hidden_history_paths: Vec<PathBuf>,
+    /// Old agent conversations offered under the drawers' rows (this fork).
+    pub(crate) ws_conversations: ws_drawers::WsConversations,
     pub theme: Theme,
     /// Appearance reported to programs running inside panes.
     pane_appearance: crate::terminal::appearance::PaneAppearance,
@@ -3611,6 +3613,7 @@ impl App {
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
             hidden_history_paths: Vec::new(),
+            ws_conversations: Default::default(),
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -4385,6 +4388,7 @@ impl App {
             closed_workspace_paths,
             pinned_closed_workspaces,
             hidden_history_paths,
+            ws_conversations: Default::default(),
             theme,
             pane_appearance,
             probed_appearance: None,
@@ -6181,7 +6185,7 @@ impl App {
     }
 
     pub fn create_workspace_at(&mut self, cwd: PathBuf) -> bool {
-        self.create_workspace_at_with_focus(cwd, true)
+        self.create_workspace_at_with_focus(cwd, true, None)
     }
 
     fn worktree_delete_pending_for(&self, cwd: &Path, resolved_path: Option<&Path>) -> bool {
@@ -6196,7 +6200,15 @@ impl App {
     /// the sidebar, but attaching another client must not move every client away
     /// from the workspace the server already had selected. Remember the selection
     /// by stable ID so this stays correct if workspace ordering changes later.
-    fn create_workspace_at_with_focus(&mut self, cwd: PathBuf, focus: bool) -> bool {
+    ///
+    /// `resume` starts its pane in that agent resume command instead of a plain
+    /// shell (this fork).
+    fn create_workspace_at_with_focus(
+        &mut self,
+        cwd: PathBuf,
+        focus: bool,
+        resume: Option<&str>,
+    ) -> bool {
         if self.worktree_delete_pending_for(&cwd, None) {
             self.show_toast("worktree deletion is still pending");
             return false;
@@ -6230,7 +6242,11 @@ impl App {
         };
         let name = ws_name(&opened_cwd);
         let branch = git_branch(&opened_cwd);
-        let Some(id) = self.spawn_into(opened_cwd.clone()) else {
+        let spawned = match resume {
+            Some(resume) => self.spawn_resume_pane(opened_cwd.clone(), resume),
+            None => self.spawn_into(opened_cwd.clone()),
+        };
+        let Some(id) = spawned else {
             self.show_toast(format!("couldn't open {} — shell failed to start", name));
             return false;
         };
@@ -9272,49 +9288,11 @@ impl App {
         let on_disk: HashSet<&str> = found.iter().map(|s| s.session_id.as_str()).collect();
         self.dismissed_sessions
             .retain(|id| on_disk.contains(id.as_str()));
-        // A session already running in a pane must not also offer itself as
-        // resumable: resuming it a second time is what makes the agent refuse the
-        // id as in use, leaving forking as the only way back in. The session id is
-        // the exact identity, so it decides first.
-        let live_ids: HashSet<String> = self
-            .status
-            .values()
-            .filter_map(|s| s.agent_session.as_ref().map(|a| a.session_id.clone()))
-            .collect();
-        // An agent that never reported its id is still recognisable by where it
-        // runs. `same_path`, not `PathBuf` equality: the same folder reaches us
-        // spelled differently (`~`, a drive letter in another case, a trailing
-        // separator) and a spelling difference was enough to miss the match.
-        //
-        // Only for such panes, and only the newest session in their folder —
-        // the one that is most likely theirs. This used to hide *every*
-        // session of that agent in that folder whenever any pane ran it there,
-        // reported id or not, so a conversation you had just closed vanished
-        // from the list as long as another one was open beside it.
-        let unidentified: Vec<(String, PathBuf)> = self
-            .status
-            .iter()
-            .filter(|(_, s)| s.agent_session.is_none() && crate::agent::is_resumable(&s.agent))
-            .filter_map(|(id, s)| self.panes.get(id).map(|p| (s.agent.clone(), p.cwd.clone())))
-            .collect();
-        // `found` is newest first, so the first match per pane is its newest.
-        let presumed_live: HashSet<String> = unidentified
-            .iter()
-            .filter_map(|(agent, cwd)| {
-                found
-                    .iter()
-                    .find(|s| s.agent == *agent && crate::platform::same_path(cwd, &s.cwd))
-                    .map(|s| s.session_id.clone())
-            })
-            .collect();
+        let live = self.live_session_ids(&found);
         let dismissed = &self.dismissed_sessions;
         let fresh: Vec<crate::agent::SessionInfo> = found
             .into_iter()
-            .filter(|s| {
-                !dismissed.contains(&s.session_id)
-                    && !live_ids.contains(&s.session_id)
-                    && !presumed_live.contains(&s.session_id)
-            })
+            .filter(|s| !dismissed.contains(&s.session_id) && !live.contains(&s.session_id))
             .collect();
         let changed = fresh.len() != self.resumable.len()
             || fresh
@@ -9337,6 +9315,43 @@ impl App {
             .collect();
         self.session_titles.retain(|id, _| keep.contains(id));
         changed
+    }
+
+    /// The sessions among `found` (newest first) that a pane is running now.
+    pub(crate) fn live_session_ids(&self, found: &[crate::agent::SessionInfo]) -> HashSet<String> {
+        // A session already running in a pane must not also offer itself as
+        // resumable: resuming it a second time is what makes the agent refuse the
+        // id as in use, leaving forking as the only way back in. The session id is
+        // the exact identity, so it decides first.
+        let mut live: HashSet<String> = self
+            .status
+            .values()
+            .filter_map(|s| s.agent_session.as_ref().map(|a| a.session_id.clone()))
+            .collect();
+        // An agent that never reported its id is still recognisable by where it
+        // runs. `same_path`, not `PathBuf` equality: the same folder reaches us
+        // spelled differently (`~`, a drive letter in another case, a trailing
+        // separator) and a spelling difference was enough to miss the match.
+        //
+        // Only for such panes, and only the newest session in their folder —
+        // the one that is most likely theirs. This used to hide *every*
+        // session of that agent in that folder whenever any pane ran it there,
+        // reported id or not, so a conversation you had just closed vanished
+        // from the list as long as another one was open beside it.
+        let unidentified: Vec<(String, PathBuf)> = self
+            .status
+            .iter()
+            .filter(|(_, s)| s.agent_session.is_none() && crate::agent::is_resumable(&s.agent))
+            .filter_map(|(id, s)| self.panes.get(id).map(|p| (s.agent.clone(), p.cwd.clone())))
+            .collect();
+        // `found` is newest first, so the first match per pane is its newest.
+        live.extend(unidentified.iter().filter_map(|(agent, cwd)| {
+            found
+                .iter()
+                .find(|s| s.agent == *agent && crate::platform::same_path(cwd, &s.cwd))
+                .map(|s| s.session_id.clone())
+        }));
+        live
     }
 
     /// Record every live agent session's current title (this fork), so the
@@ -9507,6 +9522,11 @@ impl App {
             });
             self.active_ws = self.workspaces.len() - 1;
         }
+        self.bind_resumed(id, &s);
+    }
+
+    /// Record that pane `id` now runs session `s`, which stops being offered.
+    fn bind_resumed(&mut self, id: PaneId, s: &crate::agent::SessionInfo) {
         if let Some(st) = self.status.get_mut(&id) {
             st.agent = s.agent.clone();
             st.agent_session = Some(AgentSession {

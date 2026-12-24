@@ -467,6 +467,7 @@ impl App {
         } else {
             repaired_location
         };
+        self.scan_ws_conversations(clients_attached);
         // Mission Control usage is demand-driven. Opening/focusing the dashboard,
         // changing scope, or pressing/clicking refresh queues one worker scan;
         // merely retaining a hidden mission tab performs no usage IO.

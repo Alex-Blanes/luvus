@@ -12,6 +12,7 @@
 //! adapter while callers use this facade. See `AGENTS.md` and the public
 //! Adding Agent Support guide before extending the registry.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -95,6 +96,52 @@ pub fn recent_sessions(limit: usize) -> Vec<SessionInfo> {
     out.retain(|s| seen.insert((s.agent.clone(), s.session_id.clone())));
     out.truncate(limit);
     out
+}
+
+/// Conversations kept in each of `folders`, and the titles known for them by
+/// session id. See [`conversations`].
+pub type Conversations = (HashMap<PathBuf, Vec<SessionInfo>>, HashMap<String, String>);
+
+/// Up to `limit` resumable conversations of each folder, newest first (this
+/// fork). Reads disk: call it off the app loop.
+///
+/// Claude keeps one directory per project, so each folder lists its own. The
+/// other agents are read once for all folders, through the same `recent` the
+/// AGENTS history uses, which gives only their newest one per folder.
+pub fn conversations(folders: &[PathBuf], limit: usize) -> Conversations {
+    let mut titles = HashMap::new();
+    let mut others = Vec::new();
+    for descriptor in registry::descriptors().iter().filter(|d| d.id != "claude") {
+        if let Some(d) = descriptor
+            .sessions
+            .as_ref()
+            .and_then(|ops| ops.discovery.as_ref())
+        {
+            others.extend((d.recent)(&(d.base)(), 100));
+        }
+    }
+    let claude = claude::sessions::base();
+    let by_folder = folders
+        .iter()
+        .map(|folder| {
+            let mut found: Vec<SessionInfo> = others
+                .iter()
+                .filter(|s| crate::platform::same_path(&s.cwd, folder))
+                .cloned()
+                .collect();
+            for (session, title) in claude::sessions::conversations(&claude, folder, limit) {
+                if let Some(title) = title {
+                    titles.insert(session.session_id.clone(), title);
+                }
+                found.push(session);
+            }
+            found.retain(|s| resume_command(&s.agent, &s.session_id).is_some());
+            found.sort_by_key(|s| std::cmp::Reverse(s.updated));
+            found.truncate(limit);
+            (folder.clone(), found)
+        })
+        .collect();
+    (by_folder, titles)
 }
 
 /// The most recent native session id for `agent` running in `cwd`, discovered
