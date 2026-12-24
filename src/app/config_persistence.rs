@@ -45,6 +45,8 @@ fn refresh_explicit(patch: &mut Value, previous: &Value, desired: &Value) {
     }
 }
 
+// Upstream keeps its tests mid-file; moving them would conflict on every merge.
+#[allow(clippy::items_after_test_module)]
 #[cfg(test)]
 mod tests {
     use super::*;
