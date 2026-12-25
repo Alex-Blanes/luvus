@@ -5,7 +5,7 @@
 //! single-purpose left sidebar.
 
 use super::*;
-use crate::app::{BarDrag, SidebarBar, SidebarListFocus, WsDrawer, WsDrawerHit};
+use crate::app::{AgentDockTarget, BarDrag, SidebarBar, SidebarListFocus, WsDrawer, WsDrawerHit};
 
 fn attention(s: State) -> u8 {
     match s {
@@ -71,6 +71,66 @@ fn dock_row_stride(paths_visible: bool) -> u16 {
 /// How many items fit in a list `rows` tall at its current row height.
 fn list_capacity(rows: u16, row_stride: u16) -> usize {
     (rows / row_stride) as usize
+}
+
+/// Which runtime query the dock line and its clear button refer to.
+fn visible_dock_query<'a>(
+    search: &'a crate::search::DockTextQuery,
+    filter: &'a crate::search::DockTextQuery,
+) -> Option<(bool, &'a crate::search::DockTextQuery)> {
+    if search.editing() || (search.active() && !filter.editing()) {
+        return Some((true, search));
+    }
+    if filter.editing() || filter.active() {
+        return Some((false, filter));
+    }
+    None
+}
+
+/// A query label plus a clear control, clipped to the dock. Returns the clear hit
+/// only when the whole word fits.
+pub(crate) fn draw_dock_query(
+    f: &mut RenderTarget,
+    area: Rect,
+    y: u16,
+    label: &str,
+    clear: &str,
+    t: &Theme,
+) -> Option<Rect> {
+    if y >= area.bottom() || area.width < 4 {
+        return None;
+    }
+    let clear_label = format!(" {clear} ");
+    let clear_width = crate::ui::display_width(&clear_label) as u16;
+    let clear_fits = area.width > clear_width.saturating_add(6);
+    let reserved = if clear_fits {
+        clear_width.saturating_add(1)
+    } else {
+        1
+    };
+    let query_width = usize::from(area.width.saturating_sub(2 + reserved));
+    let clipped = crate::ui::truncate(label, query_width);
+    f.render_widget(
+        Paragraph::new(Span::styled(clipped, Style::new().fg(t.accent))),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    if !clear_fits {
+        return None;
+    }
+    let rect = Rect::new(
+        area.right().saturating_sub(clear_width + 1),
+        y,
+        clear_width,
+        1,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            clear_label,
+            Style::new().fg(t.crust).bg(t.surface1),
+        )),
+        rect,
+    );
+    Some(rect)
 }
 
 /// A scrollbar on the sidebar's right edge, shown only when the list overflows
@@ -250,8 +310,9 @@ fn dock_content_rows(app: &App, kind: &DockKind) -> Option<u16> {
                 .unwrap_or(u16::MAX)
                 .saturating_mul(stride);
             let drawers = ws_drawer_rows_needed(&ws_drawers(app), stride);
+            let query = visible_dock_query(&app.workspace_search, &app.workspace_query).is_some();
             Some(
-                DOCK_HEADER_ROWS
+                (DOCK_HEADER_ROWS + u16::from(query))
                     .saturating_add(rows)
                     .saturating_add(drawers),
             )
@@ -576,11 +637,35 @@ fn draw_workspaces_dock(
     } else {
         None
     };
-    let nlist_top = area.y + DOCK_HEADER_ROWS;
-    let nrows = area.height.saturating_sub(DOCK_HEADER_ROWS);
+    app.workspace_clear_rect = None;
+    app.workspace_clear_is_search = false;
+    let shown = visible_dock_query(&app.workspace_search, &app.workspace_query);
+    let query_rows = u16::from(shown.is_some() && area.height > DOCK_HEADER_ROWS);
+    if area.height > DOCK_HEADER_ROWS {
+        if let Some((search, query)) = shown {
+            let status = if search && app.workspace_search_miss {
+                format!(" {}", app.catalog.dock_no_matches)
+            } else {
+                String::new()
+            };
+            app.workspace_clear_is_search = search;
+            app.workspace_clear_rect = draw_dock_query(
+                f,
+                area,
+                area.y + DOCK_HEADER_ROWS,
+                &crate::search::query_label(if search { "/" } else { "\\" }, query.text(), &status),
+                app.catalog.dock_clear,
+                t,
+            );
+        }
+    }
+    let nlist_top = area.y + DOCK_HEADER_ROWS + query_rows;
+    let nrows = area.height.saturating_sub(DOCK_HEADER_ROWS + query_rows);
     let paths_visible = app.config.layout.workspace_paths;
     let row_stride = dock_row_stride(paths_visible);
-    let ntotal = app.workspaces.len();
+    let order = app.filtered_workspace_rows();
+    app.align_workspace_cursor(&order);
+    let ntotal = order.len();
     // A machine-aware display client owns only the endpoint labels. The server
     // still owns the Workspaces layout and appends a bounded client projection
     // to this list, so remote endpoints share its row height and Show Paths
@@ -592,9 +677,11 @@ fn draw_workspaces_dock(
     };
     // The Pinned/History drawers sit under the list; they keep their rows but
     // never squeeze the open workspaces below one row.
+    // A filter that matches nothing takes one row to say so.
     let drawers = ws_drawers(app);
+    let message_rows = u16::from(ntotal == 0 && app.workspace_query.active());
     let drawer_rows = ws_drawer_rows_needed(&drawers, row_stride)
-        .min(nrows.saturating_sub(if ntotal > 0 { row_stride } else { 0 }));
+        .min(nrows.saturating_sub(if ntotal > 0 { row_stride } else { message_rows }));
     let total_capacity = list_capacity(nrows - drawer_rows, row_stride);
     let workspace_floor = usize::from(ntotal > 0 && total_capacity > 0);
     let endpoint_capacity = if endpoint_count <= total_capacity.saturating_sub(workspace_floor) {
@@ -613,14 +700,9 @@ fn draw_workspaces_dock(
         .saturating_mul(row_stride);
     let workspace_top = nlist_top.saturating_add(if endpoint_leading { endpoint_rows } else { 0 });
     // Draw order groups each worktree under the node it branched from (docs/18
-    // WT-4), so scroll positions index into this order, not raw creation order.
-    let order = app.workspace_display_order();
-    let active_pos = order
-        .iter()
-        .position(|(i, _)| *i == app.active_ws)
-        .unwrap_or(0);
+    // WT-4). A text query keeps that order and any parent needed for context.
+    let active_pos = order.iter().position(|(i, _)| *i == app.active_ws);
     let keyboard_focused = app.sidebar_focus == Some(SidebarListFocus::Workspaces);
-    app.workspace_cursor = app.workspace_cursor.min(ntotal.saturating_sub(1));
     // Auto-reveal the active workspace when it changes (cycle / new / resume), without
     // fighting wheel scrolling (which never changes `active_ws`).
     if keyboard_focused {
@@ -630,10 +712,12 @@ fn draw_workspaces_dock(
             app.workspaces_scroll = app.workspace_cursor + 1 - ncap;
         }
     } else if app.active_ws != app.last_active_ws_shown {
-        if active_pos < app.workspaces_scroll {
-            app.workspaces_scroll = active_pos;
-        } else if ncap > 0 && active_pos >= app.workspaces_scroll + ncap {
-            app.workspaces_scroll = active_pos + 1 - ncap;
+        if let Some(active_pos) = active_pos {
+            if active_pos < app.workspaces_scroll {
+                app.workspaces_scroll = active_pos;
+            } else if ncap > 0 && active_pos >= app.workspaces_scroll + ncap {
+                app.workspaces_scroll = active_pos + 1 - ncap;
+            }
         }
         app.last_active_ws_shown = app.active_ws;
     }
@@ -648,10 +732,15 @@ fn draw_workspaces_dock(
         .unwrap_or(u16::MAX)
         .saturating_mul(row_stride);
     app.workspaces_area = Rect::new(area.x, workspace_top, area.width, workspace_rows);
+    let no_matches = visible.is_empty();
     for (vi, (i, is_member)) in visible.into_iter().enumerate() {
         let y = workspace_top + vi as u16 * row_stride;
         let active = i == app.active_ws;
-        let selected = keyboard_focused && nscroll + vi == app.workspace_cursor;
+        let selected = keyboard_focused
+            && nscroll + vi == app.workspace_cursor
+            && app.workspace_row_selected(i);
+        app.workspace_hit_ids
+            .insert(i, app.workspaces[i].id.clone());
         ws_rects.push((i, Rect::new(area.x, y, area.width, row_stride)));
         let st = rollup(app, i);
         let ws = &app.workspaces[i];
@@ -680,6 +769,16 @@ fn draw_workspaces_dock(
             },
         );
     }
+    if no_matches && app.workspace_query.active() && workspace_top < area.bottom() {
+        line_at(
+            f,
+            workspace_top,
+            Line::from(Span::styled(
+                cat.dock_no_matches,
+                Style::new().fg(t.overlay0),
+            )),
+        );
+    }
     draw_scrollbar(
         f,
         &mut app.sidebar_bars,
@@ -706,6 +805,7 @@ fn draw_workspaces_dock(
     }
     let drawer_top = workspace_top
         .saturating_add(workspace_rows)
+        .saturating_add(message_rows)
         .saturating_add(if endpoint_leading { 0 } else { endpoint_rows });
     let bottom = drawer_top.saturating_add(drawer_rows).min(area.bottom());
     draw_ws_drawers(f, area, drawer_top, bottom, row_stride, drawers, app, t);
@@ -996,10 +1096,32 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
         f.render_widget(Paragraph::new(Span::styled(label, style)), rect);
         app.agents_filter_rects.push((!active_only, rect));
     }
+    app.agent_clear_rect = None;
+    app.agent_clear_is_search = false;
+    let shown = visible_dock_query(&app.agent_search, &app.agent_query);
+    let show_query = shown.is_some() && area.height > DOCK_HEADER_ROWS;
+    if show_query {
+        if let Some((search, query)) = shown {
+            let status = if search && app.agent_search_miss {
+                format!(" {}", app.catalog.dock_no_matches)
+            } else {
+                String::new()
+            };
+            app.agent_clear_is_search = search;
+            app.agent_clear_rect = draw_dock_query(
+                f,
+                area,
+                aheader + DOCK_HEADER_ROWS,
+                &crate::search::query_label(if search { "/" } else { "\\" }, query.text(), &status),
+                app.catalog.dock_clear,
+                t,
+            );
+        }
+    }
     // Workspace scope is controlled by prefix `A`, Settings → Keys, or an
     // agent/session row's context menu. It consumes no extra dock row.
     let scoped = app.agents_scope_active();
-    let alist_top = aheader + DOCK_HEADER_ROWS;
+    let alist_top = aheader + DOCK_HEADER_ROWS + u16::from(show_query);
     let arows = area.bottom().saturating_sub(alist_top);
     let paths_visible = app.config.layout.agent_paths;
     let row_stride = dock_row_stride(paths_visible);
@@ -1129,13 +1251,46 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     // Preserve the allocation-free default path: unscoped All indexes the
     // existing history directly, while only the opt-in scoped projection builds
     // an index. Active does neither because history is hidden.
-    let resumable_total = if active_only {
+    let mut resumable_total = if active_only {
         0
     } else if scoped {
         resumable_scoped.len()
     } else {
         app.resumable.len()
     };
+    let mut resumable_filtered = Vec::new();
+    if app.agent_query.active() {
+        // Paint the keyboard projection, including its order. Elsewhere stays
+        // outside the scrolled rows so blocked attention is not filtered away.
+        let projected = app.filtered_agent_targets();
+        app.align_agent_cursor(&projected);
+        let mut next_live = Vec::new();
+        let mut next_scheduled = Vec::new();
+        for target in &projected {
+            match target {
+                AgentDockTarget::Live(id) => {
+                    let wsname = app
+                        .workspace_of_pane(*id)
+                        .map(|workspace| workspace.name.clone())
+                        .unwrap_or_default();
+                    next_live.push((*id, wsname));
+                }
+                AgentDockTarget::Automation(id) => {
+                    if let Some(row) = scheduled
+                        .iter()
+                        .find(|(scheduled_id, ..)| scheduled_id == id)
+                    {
+                        next_scheduled.push(row.clone());
+                    }
+                }
+                AgentDockTarget::Session(index) => resumable_filtered.push(*index),
+                AgentDockTarget::Elsewhere(_) => {}
+            }
+        }
+        live = next_live;
+        scheduled = next_scheduled;
+        resumable_total = resumable_filtered.len();
+    }
     let atotal = live.len() + scheduled.len() + resumable_total;
     // The overflow line is always visible while attention is hidden, even if no
     // local rows exist. Reserve exactly one terminal row for it.
@@ -1160,7 +1315,9 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
             f,
             alist_top,
             Line::from(Span::styled(
-                if active_only {
+                if app.agent_query.active() {
+                    cat.dock_no_matches
+                } else if active_only {
                     cat.no_active_agents
                 } else {
                     cat.no_agents_or_sessions
@@ -1171,14 +1328,15 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     } else {
         for (vi, k) in (ascroll..atotal).take(acap).enumerate() {
             let y = alist_top + vi as u16 * row_stride;
-            let selected = keyboard_focused && app.agent_cursor == k;
+            let mut selected = keyboard_focused && app.agent_cursor == k;
             if let Some((id, wsname)) = live.get(k) {
                 // A live agent: runtime status + which workspace it runs in.
                 let id = *id;
+                selected &= app.agent_row_selected(&AgentDockTarget::Live(id));
                 let focused = id == focus;
                 let st = pane_state(app, id);
                 // A renamed pane is listed under its name; otherwise the
-                // detected agent kind or program reporter identifies the row.
+                // detected agent kind (or program label) identifies the row.
                 let mut agent = app
                     .agent_name_for(id)
                     .or_else(|| app.status_reporter_label(id))
@@ -1252,6 +1410,8 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
             } else if let Some((automation, agent, workspace, deadline, starting, target_state)) =
                 scheduled.get(k.saturating_sub(live.len()))
             {
+                selected &=
+                    app.agent_row_selected(&AgentDockTarget::Automation(automation.clone()));
                 automation_rects.push((
                     automation.clone(),
                     Rect::new(area.x, y, area.width, row_stride),
@@ -1296,13 +1456,18 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
             } else {
                 // A resumable session discovered on disk — click to reopen.
                 let visible_index = k - live.len() - scheduled.len();
-                let si = if scoped {
+                let si = if app.agent_query.active() {
+                    resumable_filtered[visible_index]
+                } else if scoped {
                     resumable_scoped[visible_index]
                 } else {
                     visible_index
                 };
+                selected &= app.agent_row_selected(&AgentDockTarget::Session(si));
                 let s = &app.resumable[si];
                 let row = Rect::new(area.x, y, area.width, row_stride);
+                app.session_hit_ids
+                    .insert(si, app.resumable[si].session_id.clone());
                 session_rects.push((si, row));
                 let label = " resume  ";
                 let prefix_w = 1 + crate::ui::display_width(label);
@@ -1326,16 +1491,7 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
                         .config
                         .layout
                         .agent_title
-                        .then(|| {
-                            // A module's title wins; otherwise the title the agent
-                            // itself showed while it was live (this fork remembers
-                            // it by session id, so a closed session keeps a name).
-                            app.agent_row_title_for_session(&s.agent, &s.session_id)
-                                .or_else(|| {
-                                    app.session_titles.get(&s.session_id).map(String::as_str)
-                                })
-                                .map(|title| format!("  {title}"))
-                        })
+                        .then(|| app.resumable_title(s).map(|title| format!("  {title}")))
                         .flatten()
                         .unwrap_or_else(|| format!("  {proj}"));
                     line_at(
@@ -1399,7 +1555,10 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
             );
             app.agents_elsewhere_rect =
                 Some((blocked_elsewhere[0], Rect::new(area.x, y, area.width, 1)));
-            if keyboard_focused && app.agent_cursor == atotal {
+            if keyboard_focused
+                && app.agent_cursor == atotal
+                && app.agent_row_selected(&AgentDockTarget::Elsewhere(blocked_elsewhere[0]))
+            {
                 f.buffer_mut().set_style(
                     Rect::new(area.x, y, area.width.saturating_sub(1), 1),
                     Style::new().fg(t.accent).bg(t.surface1),
@@ -1753,6 +1912,129 @@ mod tests {
         }
     }
 
+    /// A host probe updates pane colors, but the Terminal UI stays on the
+    /// native Reset/ANSI slots. Baked RGB would ignore a later palette change.
+    #[test]
+    fn terminal_sidebar_probe_keeps_indexed_selection_layers() {
+        use ratatui::style::{Color, Modifier};
+        let _env = crate::persist::test_env("terminal-sidebar-indexed");
+        for (fg, bg) in [([238; 3], [26, 26, 46]), ([51; 3], [245, 245, 240])] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let mut app = App::new(120, 40, tx).unwrap();
+            app.downsample = false;
+            app.config.theme = "terminal".into();
+            app.config.theme_follow.auto_switch = false;
+            app.theme = crate::ui::theme::Theme::terminal_native();
+            app.hover = None;
+            app.workspaces[0].name = "fixture-workspace".into();
+            app.workspaces[0].branch = None;
+            let pane = app.layout().focus;
+            app.status.get_mut(&pane).unwrap().agent = "claude".into();
+            app.resumable = vec![crate::agent::SessionInfo {
+                agent: "claude".into(),
+                session_id: "fixture-session".into(),
+                cwd: app.workspaces[0].cwd.clone(),
+                updated: std::time::UNIX_EPOCH,
+            }];
+            let colors = crate::terminal::theme_probe::TerminalColors {
+                fg,
+                bg,
+                palette: crate::terminal::theme_probe::default_ansi_palette(fg, bg),
+                palette_mask: u16::MAX,
+            };
+            app.apply_terminal_colors(&colors);
+            assert_eq!(app.theme, crate::ui::theme::Theme::terminal_native());
+            assert!(
+                !terminal_theme_has_rgb(&app.theme),
+                "the installed Terminal theme must not contain baked RGB"
+            );
+            assert_eq!(app.host_terminal_colors.as_ref().unwrap().bg, bg);
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            for keyboard in [false, true] {
+                app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Workspaces);
+                app.workspace_cursor = 0;
+                term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                let row = app.ws_rects[0].1;
+                let buffer = term.backend().buffer();
+                assert_eq!(
+                    buffer[(row.x, row.y)].bg,
+                    Color::Indexed(8),
+                    "workspace keyboard={keyboard}, bg={bg:?}"
+                );
+                let name = &buffer[(row.x + 4, row.y)];
+                assert_eq!((name.fg, name.bg), (Color::Indexed(4), Color::Indexed(8)));
+                assert!(name.modifier.contains(Modifier::BOLD));
+
+                app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Agents);
+                app.agent_cursor = 0;
+                term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+                let row = app
+                    .agent_rects
+                    .iter()
+                    .find(|(id, _)| *id == pane)
+                    .unwrap()
+                    .1;
+                let buffer = term.backend().buffer();
+                assert_eq!(
+                    buffer[(row.x, row.y)].bg,
+                    Color::Indexed(8),
+                    "agent keyboard={keyboard}, bg={bg:?}"
+                );
+                let name = (row.x..row.right())
+                    .find_map(|x| {
+                        (buffer[(x, row.y)].symbol() == "c").then_some(&buffer[(x, row.y)])
+                    })
+                    .expect("live claude name");
+                assert_eq!((name.fg, name.bg), (Color::Indexed(4), Color::Indexed(8)));
+                assert!(name.modifier.contains(Modifier::BOLD));
+                let unselected = app.session_rects[0].1;
+                assert_eq!(buffer[(unselected.x, unselected.y)].bg, Color::Reset);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_sidebar_without_probe_keeps_native_fallback() {
+        let _env = crate::persist::test_env("terminal-sidebar-no-probe");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.config.theme = "terminal".into();
+        app.theme = crate::ui::theme::Theme::terminal_native();
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent = "claude".into();
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        for keyboard in [false, true] {
+            app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Workspaces);
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            let row = app.ws_rects[0].1;
+            assert_eq!(
+                term.backend().buffer()[(row.x, row.y)].bg,
+                ratatui::style::Color::Indexed(8)
+            );
+            app.sidebar_focus = keyboard.then_some(crate::app::SidebarListFocus::Agents);
+            term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+            let row = app
+                .agent_rects
+                .iter()
+                .find(|(id, _)| *id == pane)
+                .unwrap()
+                .1;
+            assert_eq!(
+                term.backend().buffer()[(row.x, row.y)].bg,
+                ratatui::style::Color::Indexed(8)
+            );
+            assert_eq!(
+                fg_of_row(&term, "claude"),
+                Some(ratatui::style::Color::Indexed(4))
+            );
+        }
+        assert_eq!(
+            app.theme,
+            crate::ui::theme::Theme::terminal_native(),
+            "no-probe fallback never had derived layers"
+        );
+    }
+
     #[test]
     fn keyboard_focus_highlights_workspace_and_agent_rows() {
         let _env = crate::persist::test_env("sidebar-keyboard-highlight");
@@ -1872,6 +2154,31 @@ mod tests {
     // The state icon sits in a fixed one-column slot, so the text after it must
     // start at the same column no matter which state is shown.
     /// The fg colour of the first cell of the row containing `needle`.
+    fn terminal_theme_has_rgb(theme: &crate::ui::theme::Theme) -> bool {
+        [
+            theme.crust,
+            theme.mantle,
+            theme.base,
+            theme.surface0,
+            theme.surface1,
+            theme.overlay0,
+            theme.overlay1,
+            theme.subtext0,
+            theme.subtext1,
+            theme.text,
+            theme.accent,
+            theme.sel_bg,
+            theme.border,
+            theme.border_focus,
+            theme.green,
+            theme.mint,
+            theme.amber,
+            theme.coral,
+        ]
+        .into_iter()
+        .any(|color| matches!(color, ratatui::style::Color::Rgb(_, _, _)))
+    }
+
     fn fg_of_row(term: &Terminal<TestBackend>, needle: &str) -> Option<ratatui::style::Color> {
         let buf = term.backend().buffer();
         for r in 0..buf.area.height {
@@ -1892,8 +2199,11 @@ mod tests {
         let _env = crate::persist::test_env("agent-mention");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(120, 40, tx).unwrap();
-        app.workspaces[0].name = "project".into();
+        // This test exercises delegation metadata, not shell titles or a long checkout name.
+        app.config.layout.agent_title = false;
+        app.workspaces[0].name = "fixture".into();
         let id = app.layout().focus;
+        app.workspaces[0].name = "proj".into();
         app.status.get_mut(&id).unwrap().agent = "claude".into();
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
 
@@ -1997,6 +2307,91 @@ mod tests {
         assert!(app.agent_rects.iter().any(|(id, _)| *id == pane));
     }
 
+    #[test]
+    fn dock_headers_keep_native_controls_without_query_buttons() {
+        let _env = crate::persist::test_env("dock-header-no-query-buttons");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(100, 30, tx).unwrap();
+        let theme = app.theme.clone();
+        for width in [8, 16, 26, 48] {
+            let area = Rect::new(0, 0, width, 12);
+            for dock in 0..4 {
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                let mut target = crate::ui::RenderTarget::new(&mut buffer, area);
+                match dock {
+                    0 => {
+                        super::draw_workspaces_dock(&mut target, area, &mut app, &theme);
+                    }
+                    1 => {
+                        super::draw_agents_dock(&mut target, area, &mut app, &theme);
+                    }
+                    mode => {
+                        app.files_mode = if mode == 2 {
+                            crate::diff::FilesMode::Files
+                        } else {
+                            crate::diff::FilesMode::Diff
+                        };
+                        crate::ui::files::draw_files_dock(&mut target, area, &mut app, &theme);
+                    }
+                }
+                let header: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+                assert!(
+                    !header.contains('/') && !header.contains('\\'),
+                    "dock {dock} width {width}: {header}"
+                );
+                if dock == 0 && width >= 16 {
+                    assert!(header.contains('+'));
+                }
+                if dock == 1 && width >= 26 {
+                    // This fork: one button naming the current filter.
+                    assert!(header.contains(" All "), "width {width}: {header}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dock_text_filter_renders_in_a_short_dock_and_clears_by_mouse() {
+        let _env = crate::persist::test_env("dock-text-filter-geometry");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.server_mode = true;
+        app.sidebars.left.docks = vec![crate::app::DockKind::Workspaces];
+        app.workspaces[0].name = "alpha".into();
+        app.workspaces[0].cwd = std::path::PathBuf::from("/tmp/alpha");
+        app.workspaces[0].branch = None;
+        app.run_cmd(crate::app::Cmd::FocusWorkspaces);
+        app.workspace_query.begin();
+        app.workspace_query.append("zzzqqq");
+        app.workspace_query.commit();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(
+            buffer_contains(&term, "no matches"),
+            "rows {:?}",
+            app.filtered_workspace_rows()
+        );
+        let clear = app.workspace_clear_rect.expect("clear control");
+        app.handle_event(crate::event::AppEvent::Mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: clear.x,
+                row: clear.y,
+                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+            },
+        ));
+        assert!(!app.workspace_query.active());
+        let mut tiny = App::new(16, 5, std::sync::mpsc::channel().0).unwrap();
+        tiny.workspace_query.begin();
+        tiny.workspace_query.append("alpha");
+        let mut tiny_term = Terminal::new(TestBackend::new(16, 5)).unwrap();
+        tiny_term
+            .draw(|f| crate::ui::render(f, &mut tiny))
+            .expect("a very short dock does not panic");
+    }
+
     // The focused agent's "project · =pane" line sits on the selection
     // background, so it must use the same readable colour the workspaces dock
     // gives its path row. Pinned to `overlay0` it was almost invisible on green.
@@ -2005,8 +2400,11 @@ mod tests {
         let _env = crate::persist::test_env("agent-meta-colour");
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(120, 40, tx).unwrap();
-        app.workspaces[0].name = "project".into();
+        // Shell titles and checkout-name truncation are outside this color fixture.
+        app.config.layout.agent_title = false;
+        app.workspaces[0].name = "fixture".into();
         let id = app.layout().focus;
+        app.workspaces[0].name = "proj".into();
         app.status.get_mut(&id).unwrap().agent = "claude".into();
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
@@ -2314,6 +2712,56 @@ mod tests {
     }
 
     #[test]
+    fn agent_title_prefers_authoritative_osc7501_title_over_stale_shell_title() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::program_status::{parse_report, ProgramStatusStore};
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+
+        let _env = crate::persist::test_env("agent-osc7501-title");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        app.config.layout.agent_title = true;
+        let id = app.layout().focus;
+        app.status.get_mut(&id).unwrap().agent = "antigravity".into();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        // Simulate a shell precmd OSC 2 title left over before agy launched.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]2;stale-shell-precmd-title\x07");
+        app.panes.get_mut(&id).unwrap().engine = engine;
+
+        let mut store = ProgramStatusStore::default();
+        // "Fix agy title" -> Rml4IGFneSB0aXRsZQ==
+        store.apply(parse_report(b"state=working:app=agy:title=Rml4IGFneSB0aXRsZQ==").unwrap());
+        app.sync_program_status(id, store);
+        app.status.get_mut(&id).unwrap().state_source = "program_status";
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert!(
+            buffer_contains(&term, "antigravity"),
+            "recognized agent row displays its canonical agent name"
+        );
+        assert!(
+            buffer_contains(&term, "Fix agy title"),
+            "authoritative OSC 7501 title overrides stale shell OSC 2 title in AGENTS"
+        );
+        assert!(
+            !buffer_contains(&term, "stale-shell-precmd-title"),
+            "stale shell OSC 2 title must not shadow the live OSC 7501 title"
+        );
+    }
+
+    #[test]
     fn resumable_rows_show_module_session_title() {
         let _env = crate::persist::test_env("resumable-module-title");
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2362,6 +2810,19 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(buffer_contains(&term, "Ship the release"));
+
+        // The dock's text filter finds the row by that same title.
+        app.agent_query.begin();
+        app.agent_query.append("ship the");
+        app.agent_query.commit();
+        assert_eq!(
+            app.filtered_agent_targets(),
+            vec![crate::app::AgentDockTarget::Session(0)]
+        );
+        // The rows are cached; a retitled session must not keep the old match.
+        app.session_titles
+            .insert("sess-remembered".into(), "Fix the bug".into());
+        assert!(app.filtered_agent_targets().is_empty());
     }
 
     /// A folded dock keeps only its header row; the open docks share the rest
@@ -2531,6 +2992,68 @@ mod tests {
         let buf = draw(&mut app);
         assert!(has(&buf, "▸ History  1"));
         assert!(!has(&buf, "· keeper"));
+
+        // A filter nothing matches says so above the drawers, not under them,
+        // and their rows still answer clicks where they are drawn.
+        app.workspace_query.begin();
+        app.workspace_query.append("zzz-nothing");
+        app.workspace_query.commit();
+        let buf = draw(&mut app);
+        assert!(has(&buf, app.catalog.dock_no_matches));
+        assert!(has(&buf, "▾ Pinned  1"));
+        click_on(&mut app, WsDrawerHit::Toggle(WsDrawer::History));
+        assert!(has(&draw(&mut app), "· keeper"));
+    }
+
+    /// Dragging a list's bar while its query is being typed moves the selection
+    /// with it and leaves the keyboard in the prompt.
+    #[test]
+    fn a_bar_drag_keeps_a_query_being_typed() {
+        let _env = crate::persist::test_env("ws-bar-query");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 24, tx).unwrap();
+        for i in 0..20 {
+            app.workspaces.push(crate::app::Workspace {
+                id: format!("ws-{i}"),
+                name: format!("ws-{i}"),
+                cwd: format!("/tmp/ws-{i}").into(),
+                branch: None,
+                git_ahead_behind: None,
+                worktree: None,
+                tabs: vec![crate::app::Tab {
+                    id: crate::ids::public_id("tab"),
+                    layout: crate::layout::TileLayout::new(crate::ids::PaneId::alloc()),
+                    git: None,
+                    orch: false,
+                    mission: false,
+                    name: None,
+                }],
+                active_tab: 0,
+                pinned: false,
+            });
+        }
+        app.focus_workspaces_dock();
+        app.workspace_search.begin();
+        let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        let bar = *app
+            .sidebar_bars
+            .iter()
+            .find(|b| b.list == BarDrag::Workspaces)
+            .expect("the list overflows");
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: bar.track.x,
+            row: bar.track.bottom() - 1,
+            modifiers: KeyModifiers::NONE,
+        }));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+        assert_eq!(app.workspaces_scroll, bar.total - bar.cap);
+        assert_eq!(
+            app.sidebar_focus,
+            Some(crate::app::SidebarListFocus::Workspaces)
+        );
+        assert!(app.workspace_search.editing());
     }
 
     #[test]

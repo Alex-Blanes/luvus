@@ -3,7 +3,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::diff::{
     DiffAgentPicker, DiffColorMode, DiffLayoutPreference, DiffLine, DiffLineKind, DiffLoad,
@@ -189,11 +189,7 @@ pub(super) fn draw_diff_view(
     if truncated {
         hint.push_str("  TRUNCATED");
     }
-    if let DiffLoad::Ready(diff) = &view.load {
-        if let Some(reason) = diff.presentation.as_ref().and_then(|p| p.fallback.as_ref()) {
-            hint = format!(" Git fallback: {reason} · {hint}");
-        }
-    }
+    let hint = diff_footer_text(mobile, view, &hint);
     if show_footer {
         f.buffer_mut().set_line(
             footer.x,
@@ -239,7 +235,36 @@ fn draw_diff_header(f: &mut RenderTarget, area: Rect, path: &str, metadata: Line
 }
 
 fn diff_footer_visible(mobile: bool, view: &DiffView) -> bool {
-    !mobile || view.note_draft.is_some() || view.note_selecting || view.search.is_some()
+    !mobile
+        || view.note_draft.is_some()
+        || view.note_selecting
+        || view.search.is_some()
+        || git_fallback_reason(view).is_some()
+}
+
+fn git_fallback_reason(view: &DiffView) -> Option<&str> {
+    match &view.load {
+        DiffLoad::Ready(diff) => diff
+            .presentation
+            .as_ref()
+            .and_then(|presentation| presentation.fallback.as_deref()),
+        _ => None,
+    }
+}
+
+/// A phone hides the ordinary key hint. A Git fallback still has to show its
+/// reason, without also opening that full hint.
+fn diff_footer_text(mobile: bool, view: &DiffView, hint: &str) -> String {
+    let Some(reason) = git_fallback_reason(view) else {
+        return hint.to_string();
+    };
+    let reason_only =
+        mobile && view.note_draft.is_none() && !view.note_selecting && view.search.is_none();
+    if reason_only {
+        format!(" Git fallback: {reason}")
+    } else {
+        format!(" Git fallback: {reason} · {hint}")
+    }
 }
 
 fn effective_layout(preference: DiffLayoutPreference, width: u16) -> DiffLayoutPreference {
@@ -269,11 +294,9 @@ fn draw_stack(
             break;
         }
         let selected = index == view.selected || line_in_note_selection(view, line);
-        let old = line.old_line.map_or(String::new(), |n| n.to_string());
-        let new = line.new_line.map_or(String::new(), |n| n.to_string());
         let (bar, symbol) = gutter_markers(line.kind, options.marker_style);
         let numbers = if view.show_line_numbers {
-            format!("{old:>5} {new:>5} ")
+            stack_number_text(line)
         } else {
             String::new()
         };
@@ -313,6 +336,7 @@ fn draw_stack(
                     &line.text,
                     fragment_byte_start..fragment_byte_end,
                     Style::new().fg(style.text).bg(style.bg),
+                    options.color_mode,
                     t,
                 ));
                 fill_bg(f, Rect::new(area.x, y, area.width, 1), style.bg);
@@ -337,6 +361,7 @@ fn draw_stack(
                 &line.text,
                 text_start..text_end,
                 Style::new().fg(style.text).bg(style.bg),
+                options.color_mode,
                 t,
             ));
             fill_bg(f, Rect::new(area.x, y, area.width, 1), style.bg);
@@ -565,6 +590,13 @@ fn record_split_source_hit(
         .and_then(|number| view.stack_indices.get(&(side, number)).copied())
         .or(structural.then_some(mapped_index).flatten());
     if let Some(index) = index {
+        // Structural rows are not note anchors. A zero-width rect still tells
+        // keyboard follow that the row was drawn, without accepting a click.
+        let rect = if structural {
+            Rect::new(rect.x, rect.y, 0, rect.height)
+        } else {
+            rect
+        };
         hits.source.push((hits.pane, index, side, rect));
     }
 }
@@ -838,7 +870,7 @@ fn draw_agent_picker(f: &mut RenderTarget, area: Rect, picker: &DiffAgentPicker,
         width,
         height,
     );
-    f.render_widget(Clear, rect);
+    f.clear_overlay(rect);
     f.render_widget(
         Block::new()
             .borders(Borders::ALL)
@@ -935,6 +967,7 @@ fn draw_split_side(
             &line.text,
             fragment_range,
             text_style,
+            options.color_mode,
             t,
         ));
     } else {
@@ -1079,6 +1112,7 @@ fn search_fragment_spans<'a>(
     text: &'a str,
     range: std::ops::Range<usize>,
     base_style: Style,
+    color_mode: DiffColorMode,
     t: &Theme,
 ) -> Vec<Span<'a>> {
     let Some(search) = view
@@ -1086,7 +1120,7 @@ fn search_fragment_spans<'a>(
         .as_ref()
         .filter(|search| !search.query.is_empty())
     else {
-        return token_fragment_spans(view, row, text, range, base_style, t);
+        return token_fragment_spans(view, row, text, range, base_style, color_mode, t);
     };
     let hits = search
         .matches
@@ -1109,6 +1143,7 @@ fn search_fragment_spans<'a>(
                 text,
                 cursor..start,
                 base_style,
+                color_mode,
                 t,
             ));
         }
@@ -1127,11 +1162,14 @@ fn search_fragment_spans<'a>(
             text,
             cursor..range.end,
             base_style,
+            color_mode,
             t,
         ));
     }
     if spans.is_empty() {
-        spans.extend(token_fragment_spans(view, row, text, range, base_style, t));
+        spans.extend(token_fragment_spans(
+            view, row, text, range, base_style, color_mode, t,
+        ));
     }
     spans
 }
@@ -1142,6 +1180,7 @@ fn token_fragment_spans<'a>(
     text: &'a str,
     range: std::ops::Range<usize>,
     base: Style,
+    color_mode: DiffColorMode,
     t: &Theme,
 ) -> Vec<Span<'a>> {
     let tokens = match (&view.load, view.stack_rows.get(row).and_then(line_anchor)) {
@@ -1156,11 +1195,12 @@ fn token_fragment_spans<'a>(
     };
     let mut result = Vec::new();
     let mut cursor = range.start;
+    let (addition, deletion) = change_colors(color_mode, t);
     let color =
         if view.stack_rows[row].old_line.is_some() && view.stack_rows[row].new_line.is_none() {
-            t.coral
+            deletion
         } else {
-            t.mint
+            addition
         };
     for token in tokens {
         let start = token.start.max(range.start);
@@ -1221,6 +1261,144 @@ impl<'a> Iterator for WrappedText<'a> {
         self.offset = end;
         Some(&self.text[start..end])
     }
+}
+
+pub(crate) fn stack_note_index(
+    view: &DiffView,
+    notes: &[crate::diff::ReviewNote],
+    width: u16,
+) -> std::collections::HashMap<(DiffSide, u32), usize> {
+    let mut rows = std::collections::HashMap::new();
+    if notes.is_empty() {
+        return rows;
+    }
+    for note in notes {
+        if note.anchor.diff_key != view.key
+            || view.note_edit_id.as_deref() == Some(note.id.as_str())
+        {
+            continue;
+        }
+        let card_width = width.saturating_sub(6);
+        let height = if card_width < 20 {
+            1
+        } else {
+            let body_width = card_width.saturating_sub(4).max(1);
+            note_editor_lines(&note.body, body_width)
+                .len()
+                .min(6)
+                .saturating_add(2)
+        };
+        *rows
+            .entry((note.anchor.side, note.anchor.end_line))
+            .or_insert(0) += height;
+    }
+    rows
+}
+
+/// Scroll that keeps the selected Stack row, including its wrap and note card,
+/// inside the viewport.
+///
+/// A one-line row still uses one screen row, so an unwrapped `G` leaves the
+/// last row at the bottom. Taller rows reserve their full height when it fits.
+pub(crate) fn stack_jump_scroll(
+    view: &DiffView,
+    note_rows: &std::collections::HashMap<(DiffSide, u32), usize>,
+    viewport: usize,
+    width: u16,
+    marker_style: DiffMarkerStyle,
+) -> usize {
+    let last = view.stack_rows.len().saturating_sub(1);
+    let selected = view.selected.min(last);
+    let scroll = view.scroll.min(last);
+    if viewport == 0 || view.stack_rows.is_empty() {
+        return selected;
+    }
+    if selected < scroll {
+        return selected;
+    }
+    let mut height = |index: usize| -> usize {
+        let notes = view
+            .stack_rows
+            .get(index)
+            .and_then(line_anchor)
+            .and_then(|anchor| note_rows.get(&anchor).copied())
+            .unwrap_or(0);
+        stack_source_rows(view, index, width, marker_style)
+            .saturating_add(notes)
+            .max(1)
+    };
+    let selected_height = height(selected);
+    let mut y = 0usize;
+    for index in scroll..selected {
+        y = y.saturating_add(height(index));
+        if y >= viewport {
+            return bottom_aligned_scroll(selected, viewport, &mut height);
+        }
+    }
+    if y.saturating_add(selected_height.min(viewport)) <= viewport {
+        scroll
+    } else {
+        bottom_aligned_scroll(selected, viewport, &mut height)
+    }
+}
+
+fn bottom_aligned_scroll(
+    selected: usize,
+    viewport: usize,
+    height: &mut impl FnMut(usize) -> usize,
+) -> usize {
+    let selected_height = height(selected);
+    if selected_height >= viewport {
+        return selected;
+    }
+    let mut start = selected;
+    let mut used = selected_height;
+    while start > 0 {
+        let previous = height(start - 1);
+        if used.saturating_add(previous) > viewport {
+            break;
+        }
+        used += previous;
+        start -= 1;
+    }
+    start
+}
+
+fn stack_source_rows(
+    view: &DiffView,
+    index: usize,
+    width: u16,
+    marker_style: DiffMarkerStyle,
+) -> usize {
+    let Some(line) = view.stack_rows.get(index) else {
+        return 1;
+    };
+    if !view.effective_wrap(width) {
+        return 1;
+    }
+    let gutter = stack_gutter_columns(line, view.show_line_numbers, marker_style);
+    let text_width = width.saturating_sub(gutter as u16).max(1);
+    wrapped_text(&line.text, text_width).count().max(1)
+}
+
+fn stack_number_text(line: &DiffLine) -> String {
+    let old = line.old_line.map_or(String::new(), |n| n.to_string());
+    let new = line.new_line.map_or(String::new(), |n| n.to_string());
+    format!("{old:>5} {new:>5} ")
+}
+
+fn stack_gutter_columns(
+    line: &DiffLine,
+    show_line_numbers: bool,
+    marker_style: DiffMarkerStyle,
+) -> usize {
+    let (bar, symbol) = gutter_markers(line.kind, marker_style);
+    let numbers = if show_line_numbers {
+        stack_number_text(line).chars().count()
+    } else {
+        0
+    };
+    bar.chars().count() + numbers + symbol.chars().count()
 }
 
 fn wrapped_text(text: &str, width: u16) -> WrappedText<'_> {
@@ -1326,7 +1504,7 @@ mod tests {
             presentation: Some(presentation),
         }));
         let base = Style::new().fg(theme.text);
-        let spans = search_fragment_spans(&view, 0, text, 1..4, base, &theme);
+        let spans = search_fragment_spans(&view, 0, text, 1..4, base, DiffColorMode::Theme, &theme);
         assert_eq!(spans[0].content, "新");
         assert!(spans[0]
             .style
@@ -1335,8 +1513,47 @@ mod tests {
         view.search_begin();
         view.search_push('新');
         view.search_commit();
-        let spans = search_fragment_spans(&view, 0, text, 1..4, base, &theme);
+        let spans = search_fragment_spans(&view, 0, text, 1..4, base, DiffColorMode::Theme, &theme);
         assert_eq!(spans[0].style.bg, Some(theme.accent));
+    }
+
+    #[test]
+    fn standard_color_mode_keeps_token_emphasis_off_the_theme() {
+        let theme = Theme::quattro_rally();
+        let (addition, deletion) = change_colors(DiffColorMode::Standard, &theme);
+        assert_ne!(addition, theme.mint);
+        assert_ne!(deletion, theme.coral);
+        let old = "a旧z";
+        let new = "a新z";
+        let mut view = test_view(vec![
+            changed_line(DiffLineKind::Deletion, old),
+            changed_line(DiffLineKind::Addition, new),
+        ]);
+        let presentation = crate::diff::provider::parse(
+            br#"{"status":"changed","aligned_lines":[[0,null],[null,0]],"chunks":[[{"lhs":{"line_number":0,"changes":[{"start":1,"end":4,"content":"\u65e7"}]}},{"rhs":{"line_number":0,"changes":[{"start":1,"end":4,"content":"\u65b0"}]}}]]}"#,
+            old,
+            new,
+            3,
+        )
+        .unwrap();
+        view.load = DiffLoad::Ready(std::sync::Arc::new(FileDiff {
+            key: view.key.clone(),
+            status: crate::diff::DiffFileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            binary: false,
+            truncated: false,
+            omitted_lines: 0,
+            hunks: Vec::new(),
+            presentation: Some(presentation),
+        }));
+        let base = Style::new().fg(theme.text);
+        let removed =
+            token_fragment_spans(&view, 0, old, 1..4, base, DiffColorMode::Standard, &theme);
+        let added =
+            token_fragment_spans(&view, 1, new, 1..4, base, DiffColorMode::Standard, &theme);
+        assert_eq!(removed[0].style.fg, Some(deletion));
+        assert_eq!(added[0].style.fg, Some(addition));
     }
 
     #[test]
@@ -1365,6 +1582,30 @@ mod tests {
     }
 
     #[test]
+    fn mobile_footer_shows_git_fallback_reason_without_the_normal_hint() {
+        let mut hidden = test_view(vec![changed_line(DiffLineKind::Addition, "same")]);
+        assert!(!diff_footer_visible(true, &hidden));
+        hidden.load = DiffLoad::Ready(std::sync::Arc::new(FileDiff {
+            key: hidden.key.clone(),
+            status: crate::diff::DiffFileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+            binary: false,
+            truncated: false,
+            omitted_lines: 0,
+            hunks: Vec::new(),
+            presentation: Some(crate::diff::provider::Presentation::git_fallback(
+                "cannot start difft: missing",
+            )),
+        }));
+        assert!(diff_footer_visible(true, &hidden));
+        let mobile = diff_footer_text(true, &hidden, " [j/k] move  [q] close");
+        assert_eq!(mobile, " Git fallback: cannot start difft: missing");
+        assert!(!mobile.contains("[j/k]"));
+        assert!(diff_footer_text(false, &hidden, " [j/k] move").contains("[j/k]"));
+    }
+
+    #[test]
     fn search_highlight_projects_unicode_matches_into_visible_fragments() {
         let theme = Theme::quattro_rally();
         let line = "a界Needle x needle";
@@ -1376,7 +1617,15 @@ mod tests {
         view.search_commit();
 
         let base = Style::new().fg(theme.text).bg(theme.mantle);
-        let full = search_fragment_spans(&view, 0, line, 0..line.len(), base, &theme);
+        let full = search_fragment_spans(
+            &view,
+            0,
+            line,
+            0..line.len(),
+            base,
+            DiffColorMode::Theme,
+            &theme,
+        );
         assert_eq!(
             full.iter()
                 .map(|span| span.content.as_ref())
@@ -1391,8 +1640,24 @@ mod tests {
             .any(|span| span.content == "needle" && span.style.bg == Some(theme.amber)));
 
         let first_end = "a界Nee".len();
-        let first = search_fragment_spans(&view, 0, line, 0..first_end, base, &theme);
-        let second = search_fragment_spans(&view, 0, line, first_end..line.len(), base, &theme);
+        let first = search_fragment_spans(
+            &view,
+            0,
+            line,
+            0..first_end,
+            base,
+            DiffColorMode::Theme,
+            &theme,
+        );
+        let second = search_fragment_spans(
+            &view,
+            0,
+            line,
+            first_end..line.len(),
+            base,
+            DiffColorMode::Theme,
+            &theme,
+        );
         assert!(first
             .iter()
             .any(|span| span.content == "Nee" && span.style.bg == Some(theme.accent)));

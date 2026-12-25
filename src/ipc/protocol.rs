@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::sound::SoundSignal;
 use crate::terminal::theme_probe::TerminalColors;
 
-pub const PROTOCOL_VERSION: u32 = 20;
+/// 25 adds `ClientMessage::HostGraphics`, `Ready.probe_graphics`, and
+/// `ServerMessage::ProbeHostGraphics`. 24 adds Kitty graphics bytes to
+/// `FrameData` and `FrameDiff`. 23 adds `TerminalColors.palette_mask` so
+/// unreported ANSI slots are not invented. `Hello` stays frozen; mismatched
+/// peers still stop at Welcome.
+pub const PROTOCOL_VERSION: u32 = 25;
 /// v0.14.1 shipped protocol 17 with `Welcome` accidentally moved to enum
 /// variant one. Its mismatch reply must use that released position.
 const V0141_PROTOCOL_VERSION: u32 = 17;
@@ -96,6 +101,12 @@ pub enum ClientMessage {
     /// Native clipboard success for the exact copy sent to this attachment.
     ClipboardSucceeded {
         receipt: u64,
+    },
+    /// This display's one-pixel Kitty graphics query. `supported` is true only
+    /// when the host answered OK. Silence and errors stay false, and the server
+    /// then neither places images here nor acknowledges a child's `a=q`.
+    HostGraphics {
+        supported: bool,
     },
 }
 
@@ -222,6 +233,9 @@ pub enum ServerMessage {
     /// still decode the version-mismatch reply from an older server.
     Ready {
         probe_terminal: bool,
+        /// Kitty graphics are enabled, so the client asks its terminal whether
+        /// it can draw images. While they are off the client never asks.
+        probe_graphics: bool,
     },
     /// Exact client-owned Workspaces dock for the current viewport. `None`
     /// means the client must use its modal/mobile fallback.
@@ -264,6 +278,9 @@ pub enum ServerMessage {
         text: String,
         receipt: u64,
     },
+    /// Kitty graphics were turned on after this client attached. It asks its
+    /// terminal once and answers with `ClientMessage::HostGraphics`.
+    ProbeHostGraphics,
 }
 
 /// The only historical pre-negotiation server shape that shipped with
@@ -367,12 +384,31 @@ pub struct ShellDockRect {
     pub chrome: MachineFormTheme,
 }
 
+impl ShellDockRect {
+    /// The client samples the dock background at its top-left cell.
+    pub(super) fn can_sample_background(&self) -> bool {
+        !self.overlay_dims_background
+            && !self
+                .overlay
+                .is_some_and(|overlay| overlay.contains(self.x, self.y))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShellDockBlock {
     pub x: u16,
     pub y: u16,
     pub width: u16,
     pub height: u16,
+}
+
+impl ShellDockBlock {
+    pub(super) fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.x
+            && x < self.x.saturating_add(self.width)
+            && y >= self.y
+            && y < self.y.saturating_add(self.height)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
@@ -399,6 +435,37 @@ pub struct ShellWorkspace {
     pub nested: bool,
 }
 
+/// Hardware cursor appearance for the focused child.
+///
+/// `shape`: 0 block, 1 underline, 2 beam. `explicit` is false until the child
+/// sends DECSCUSR or OSC 50; a steady block without it restores the host
+/// default. `color` is `0xRRGGBB` when the child set OSC 12; `None` restores
+/// the terminal color.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCursorStyle {
+    pub shape: u8,
+    pub blinking: bool,
+    pub color: Option<u32>,
+    /// The child chose a style. `false` is CSI 0 q, not a steady block.
+    pub explicit: bool,
+}
+
+impl HostCursorStyle {
+    pub fn from_appearance(appearance: crate::terminal::vt::CursorAppearance) -> Self {
+        let shape = match appearance.shape {
+            crate::terminal::vt::CursorShape::Block => 0,
+            crate::terminal::vt::CursorShape::Underline => 1,
+            crate::terminal::vt::CursorShape::Beam => 2,
+        };
+        Self {
+            shape,
+            blinking: appearance.blinking,
+            color: appearance.color,
+            explicit: appearance.explicit,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 pub struct FrameData {
     pub width: u16,
@@ -413,6 +480,14 @@ pub struct FrameData {
     /// in-view PTY still parks IME (Pi `?25l` after CUP to its input marker).
     #[serde(default)]
     pub cursor_visible: bool,
+    /// Focused pane's DECSCUSR / OSC 12 request. The client applies it to the
+    /// one hardware cursor. Unset (`explicit == false`) is CSI 0 q; an explicit
+    /// steady block is CSI 2 q.
+    pub cursor_style: HostCursorStyle,
+    /// Kitty graphics commands for this client's host terminal. Empty when the
+    /// visible placements are unchanged. Never contains Unicode placeholders.
+    #[serde(default)]
+    pub graphics: Vec<u8>,
 }
 
 /// A sparse update sent instead of a full `FrameData` when the dimensions are
@@ -428,6 +503,10 @@ pub struct FrameDiff {
     pub cursor: Option<(u16, u16)>,
     #[serde(default)]
     pub cursor_visible: bool,
+    pub cursor_style: HostCursorStyle,
+    /// Kitty graphics delta for this client's host terminal.
+    #[serde(default)]
+    pub graphics: Vec<u8>,
 }
 
 /// A maximal run of adjacent changed cells that share `fg`/`bg`/`mods`. `symbols`
@@ -500,6 +579,7 @@ pub fn apply_diff(frame: &mut FrameData, diff: &FrameDiff) {
     frame.height = diff.height;
     frame.cursor = diff.cursor;
     frame.cursor_visible = diff.cursor_visible;
+    frame.cursor_style = diff.cursor_style;
     for run in &diff.runs {
         for (k, sym) in run.symbols.iter().enumerate() {
             if let Some(slot) = frame.cells.get_mut(run.start as usize + k) {
@@ -579,6 +659,7 @@ pub fn frame_from_buffer(
     buf: &Buffer,
     cursor: Option<(u16, u16)>,
     cursor_visible: bool,
+    cursor_style: HostCursorStyle,
 ) -> FrameData {
     let area = buf.area;
     let mut cells = Vec::with_capacity(area.width as usize * area.height as usize);
@@ -603,6 +684,8 @@ pub fn frame_from_buffer(
         hyperlinks: Vec::new(),
         cursor,
         cursor_visible: cursor.is_some() && cursor_visible,
+        cursor_style,
+        graphics: Vec::new(),
     }
 }
 
@@ -817,7 +900,8 @@ mod tests {
         };
         assert_eq!(
             tag(&ServerMessage::Ready {
-                probe_terminal: false
+                probe_terminal: false,
+                probe_graphics: false,
             }),
             11
         );
@@ -968,6 +1052,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: Some((1, 0)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         });
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).unwrap();
@@ -1209,7 +1295,7 @@ mod tests {
         );
 
         // Full-frame serialization blanks it.
-        let frame = frame_from_buffer(&buf, None, false);
+        let frame = frame_from_buffer(&buf, None, false, HostCursorStyle::default());
         assert_eq!(frame.cells[0].symbol, "🔴", "emoji at col 0");
         assert_eq!(
             frame.cells[1].symbol, "",
@@ -1219,7 +1305,12 @@ mod tests {
 
         // The per-frame diff path blanks it too, so a modal that repaints via
         // `diff_buffer` (the hot path) is fixed as well.
-        let mut prev = frame_from_buffer(&Buffer::empty(Rect::new(0, 0, 6, 1)), None, false);
+        let mut prev = frame_from_buffer(
+            &Buffer::empty(Rect::new(0, 0, 6, 1)),
+            None,
+            false,
+            HostCursorStyle::default(),
+        );
         let runs = diff_buffer(&mut prev, &buf);
         let changed: Vec<&str> = runs
             .iter()
@@ -1237,7 +1328,12 @@ mod tests {
         use ratatui::layout::Rect;
         let area = Rect::new(0, 0, 4, 2);
         // `prev` starts as the blank buffer.
-        let mut prev = frame_from_buffer(&Buffer::empty(area), None, false);
+        let mut prev = frame_from_buffer(
+            &Buffer::empty(area),
+            None,
+            false,
+            HostCursorStyle::default(),
+        );
         // A buffer with two adjacent changed cells on row 0.
         let mut buf = Buffer::empty(area);
         buf[(1, 0)].set_symbol("a");
@@ -1248,7 +1344,10 @@ mod tests {
         assert_eq!(runs[0].start, 1);
         assert_eq!(runs[0].symbols, vec!["a".to_string(), "b".to_string()]);
         // `prev` was updated in place to equal the buffer.
-        assert_eq!(prev.cells, frame_from_buffer(&buf, None, false).cells);
+        assert_eq!(
+            prev.cells,
+            frame_from_buffer(&buf, None, false, HostCursorStyle::default()).cells
+        );
         // Diffing the same buffer again yields nothing (no spurious frames).
         assert!(diff_buffer(&mut prev, &buf).is_empty());
     }
@@ -1268,6 +1367,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: Some((0, 0)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut new = old.clone();
         new.cells[1] = cell("X"); // one cell changed
@@ -1288,6 +1389,8 @@ mod tests {
                 runs,
                 cursor: new.cursor,
                 cursor_visible: new.cursor_visible,
+                cursor_style: HostCursorStyle::default(),
+                graphics: Vec::new(),
             },
         );
         assert!(rebuilt == new, "diff reconstructs the new frame");
@@ -1312,6 +1415,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let links = [crate::app::RenderedHyperlink {
             pane: crate::ids::PaneId(7),
@@ -1371,6 +1476,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: None,
             cursor_visible: false,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut new = old.clone();
         // "hi" same color at 1..3, then a different-color "X" at 3.
@@ -1405,6 +1512,8 @@ mod tests {
             hyperlinks: Vec::new(),
             cursor: Some((0, 0)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         };
         let mut f2 = f1.clone();
         f2.cells[3] = cell("Z", 9);
@@ -1418,6 +1527,8 @@ mod tests {
             runs: diff_runs(&f1, &f2),
             cursor: f2.cursor,
             cursor_visible: f2.cursor_visible,
+            cursor_style: HostCursorStyle::default(),
+            graphics: Vec::new(),
         });
         let mut wire = Vec::new();
         write_message(&mut wire, &frame_msg).unwrap();
@@ -1479,6 +1590,7 @@ mod size_probe {
             hyperlinks: Vec::new(),
             cursor: Some((0, 0)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
         }
     }
     fn ser(m: &ServerMessage) -> usize {
@@ -1502,6 +1614,7 @@ mod size_probe {
             runs: diff_runs(&f0, &f1),
             cursor: f1.cursor,
             cursor_visible: f1.cursor_visible,
+            cursor_style: HostCursorStyle::default(),
         }));
         // simulate a line of output: 40 chars, same color
         let mut f2 = f0.clone();
@@ -1514,6 +1627,7 @@ mod size_probe {
             runs: diff_runs(&f0, &f2),
             cursor: Some((40, 1)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
         }));
         // a full-screen redraw of same-colored text (worst streaming case)
         let mut f3 = f0.clone();
@@ -1526,6 +1640,7 @@ mod size_probe {
             runs: diff_runs(&f0, &f3),
             cursor: Some((0, 0)),
             cursor_visible: true,
+            cursor_style: HostCursorStyle::default(),
         }));
         println!("FULL frame (120x32)      : {full} bytes");
         println!(

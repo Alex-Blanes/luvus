@@ -21,7 +21,9 @@ use crate::layout::{Axis, Dir, TileLayout};
 use crate::module::context::Target;
 use crate::persist::{self, SessionSnapshot};
 use crate::terminal::pty::Pane;
+
 use crate::ui::theme::{State, Theme};
+use program_resume::{CloseAction, ResumeJob, ResumeSave};
 
 mod automation;
 mod automation_persistence;
@@ -31,12 +33,14 @@ mod board;
 mod commander_tests;
 mod config_persistence;
 mod cwd;
+mod program_resume;
 pub use board::{
     agent_choices, automation_agent_choices, automation_agent_choices_for,
     automation_agent_supports, task_agent_choices, TaskRetryResult,
 };
 pub(crate) mod diff;
 mod dispatch;
+pub(crate) mod dock_filter;
 mod file_jobs;
 pub(crate) mod files;
 mod git;
@@ -53,8 +57,10 @@ mod preview;
 mod search;
 pub(crate) mod session_menu;
 mod settings;
+pub(crate) use settings::THEME_FOLLOW_ROWS;
 mod switcher;
 mod ws_drawers;
+pub(crate) use ws_drawers::remember_pinned_closed;
 pub use ws_drawers::{WsDrawer, WsDrawerHit};
 
 #[cfg(test)]
@@ -295,6 +301,21 @@ pub struct ModuleDock {
 pub(crate) struct AgentRowTitle {
     pub(crate) owner: Option<String>,
     pub(crate) text: String,
+}
+
+#[derive(Default)]
+struct AgentTitleChanges {
+    panes: HashSet<PaneId>,
+    sessions: HashMap<String, HashSet<String>>,
+}
+
+impl AgentTitleChanges {
+    fn session(&mut self, agent: &str, session_id: &str) {
+        self.sessions
+            .entry(agent.to_owned())
+            .or_default()
+            .insert(session_id.to_owned());
+    }
 }
 
 pub(crate) const MAX_AGENT_ROW_TITLE_BYTES: usize = 256;
@@ -1029,10 +1050,17 @@ pub(crate) const FILE_NAME_MAX: usize = 120;
 pub struct PaneMenu {
     /// The right-clicked pane the actions target.
     pub pane: PaneId,
-    /// Top-left corner of the popup (the click point, clamped on-screen).
+    /// Click point, or the pane center when `center_on_anchor` is set.
     pub anchor: (u16, u16),
+    /// Keyboard opens center the popup on `anchor`. A pointer menu uses it as
+    /// the top-left, clamped with the rest of the popup.
+    pub center_on_anchor: bool,
     /// Each visible item + its clickable rect, filled in by the renderer.
     pub items: Vec<(PaneMenuItem, Rect)>,
+    /// Keyboard-selected rendered item. Mouse-opened menus start without one.
+    pub selected: Option<usize>,
+    /// Keyboard-selected row in the move-to-tab submenu.
+    pub move_selected: Option<usize>,
     /// Module actions offered here, snapshotted when the menu opened (docs/13 §3.8).
     pub module_actions: Vec<ModuleMenuAction>,
     /// "Move to tab" destinations (target + label), snapshotted at open. The
@@ -1059,7 +1087,8 @@ pub struct PaneMenu {
     pub document_preview: Option<(PathBuf, crate::files::preview::PreviewKind)>,
 }
 
-/// Where "Move to tab" sends the pane: an existing tab (by index) or a fresh one.
+/// Where "Move Pane" sends the pane: an existing tab (by index), a fresh one, or
+/// beside (`Axis::Col`) or below (`Axis::Row`) another pane in the workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MoveTarget {
     Tab(usize),
@@ -1069,6 +1098,10 @@ pub enum MoveTarget {
     /// so a moved agent keeps working in the folder it was started in — the move
     /// is about where you *look* for it.
     Workspace(usize),
+    NextTo {
+        pane: PaneId,
+        axis: Axis,
+    },
 }
 
 /// Why an existing pane could not be re-parented to another tab. Indices in
@@ -1084,6 +1117,10 @@ pub enum PaneMoveError {
     NoChange,
     /// The target workspace index is not a workspace.
     WorkspaceOutOfRange,
+    /// The anchor pane is missing, in another workspace, or not in a pane tab.
+    TargetPaneNotFound,
+    /// A pane cannot be placed next to itself.
+    SamePane,
 }
 
 /// The pane's new location after a successful move (internal zero-based indices).
@@ -1155,13 +1192,15 @@ pub enum PaneMenuItem {
     /// "Open File" — open the file path that was under the right-click, in luvus
     /// rather than the OS (docs/58). Offered only for a path that exists.
     OpenFile,
-    /// "Fork to new pane" — branch this pane's agent session into a new pane to
-    /// the right, preserving the original's context (docs/23). Shown only for
-    /// fork-capable agents.
+    /// "Fork Right" / "Fork Down": branch this pane's agent session into a new
+    /// pane to the right or below, preserving the original's context (docs/23).
+    /// Shown only for fork-capable agents.
     ForkPane,
+    ForkPaneDown,
     /// "What's running here?" — the OS process tree for this pane (docs/07).
     RunningCmd,
-    /// Parent row: hovering it opens a submenu of tabs to move this pane into.
+    /// Parent row ("Move Pane"): opens a submenu of tabs to move this pane into
+    /// and other panes to place it beside or below.
     MoveToTab,
     /// "Rename" this pane (sets its live name, shown on the title strip).
     RenamePane,
@@ -1181,6 +1220,7 @@ impl PaneMenuItem {
         PaneMenuItem::SplitHorizontal,
         PaneMenuItem::Transpose,
         PaneMenuItem::ForkPane,
+        PaneMenuItem::ForkPaneDown,
         PaneMenuItem::OpenLink,
         PaneMenuItem::OpenFile,
         PaneMenuItem::RunningCmd,
@@ -1287,6 +1327,14 @@ pub struct WsRename {
 /// with the CLI so local validation and the socket mutation agree.
 pub(crate) const WS_NAME_MAX: usize = 40;
 const MAX_CLOSED_WORKSPACE_PATHS: usize = 128;
+
+pub(crate) fn remember_closed_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    paths.retain(|closed| !crate::platform::same_path(closed, &path));
+    if paths.len() >= MAX_CLOSED_WORKSPACE_PATHS {
+        paths.remove(0);
+    }
+    paths.push(path);
+}
 const FOCUS_HISTORY_LIMIT: usize = 64;
 
 /// Why workspace metadata could not be changed.
@@ -2003,6 +2051,7 @@ pub struct PaneStatus {
     program_status_exit_boundary: Option<u64>,
     program_status_completed_through: u64,
     program_status_presentation_changed: bool,
+    program_status_authority: bool,
 }
 
 impl PaneStatus {
@@ -2015,12 +2064,13 @@ impl PaneStatus {
         if let Some(previous) = self.program_status.as_ref() {
             store.preserve_done_reads(previous);
         }
-        let presentation_changed = self
-            .program_status
-            .as_ref()
-            .map_or(!store.is_empty(), |previous| {
-                !store.same_presentation(previous)
-            });
+        let presentation_changed =
+            self.program_status
+                .as_ref()
+                .map_or(!store.is_empty(), |previous| {
+                    !store.same_presentation(previous)
+                        || store.has_current_reports() != previous.has_current_reports()
+                });
         self.program_status_presentation_changed |= presentation_changed;
         self.program_status = (!store.is_empty()).then_some(store);
         if self.program_status.is_none() {
@@ -2075,6 +2125,7 @@ impl PaneStatus {
             program_status_exit_boundary: None,
             program_status_completed_through: 0,
             program_status_presentation_changed: false,
+            program_status_authority: false,
         }
     }
 }
@@ -2237,7 +2288,7 @@ impl Selection {
     }
 
     /// True only when the drag actually moved (so a plain click isn't a copy).
-    fn has_range(&self) -> bool {
+    pub(crate) fn has_range(&self) -> bool {
         self.anchor != self.cursor
             || (self.scrolled
                 && self
@@ -2360,6 +2411,14 @@ impl MenuScroll {
         offset
     }
 
+    #[cfg(test)]
+    pub(crate) fn popup_rect(&self, id: PopupId) -> Option<Rect> {
+        self.frames
+            .iter()
+            .rev()
+            .find_map(|&(drawn, rect, _)| (drawn == id).then_some(rect))
+    }
+
     /// Adjust one popup so `selected` remains inside its visible row window.
     pub fn reveal(&mut self, id: PopupId, selected: usize, window: usize, max: usize) {
         if window == 0 {
@@ -2427,6 +2486,7 @@ pub const WORKTREE_REMOVE_PENDING: &str = "__worktree_remove_pending__";
 #[derive(Debug)]
 pub(crate) enum WorktreeRemoveError {
     InUse(WorktreeRemoveBlockers),
+    PersistFailed,
     Git(String),
 }
 
@@ -2434,6 +2494,7 @@ impl WorktreeRemoveError {
     pub(crate) fn into_dispatch(self) -> (String, String) {
         match self {
             Self::InUse(blockers) => ("worktree_in_use".into(), blockers.message()),
+            Self::PersistFailed => ("persist_failed".into(), self.to_string()),
             Self::Git(message) => ("git_error".into(), message),
         }
     }
@@ -2443,6 +2504,9 @@ impl std::fmt::Display for WorktreeRemoveError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InUse(blockers) => formatter.write_str(&blockers.message()),
+            Self::PersistFailed => {
+                formatter.write_str("could not save session before removing worktree")
+            }
             Self::Git(message) => formatter.write_str(message),
         }
     }
@@ -2651,6 +2715,13 @@ enum UiRepeatContext {
     Empty,
 }
 
+#[derive(Clone, Copy)]
+struct RenderDisplay {
+    graphics_ready: bool,
+    cell_width_px: u16,
+    cell_height_px: u16,
+}
+
 pub struct App {
     pub panes: HashMap<PaneId, Pane>,
     /// A short, event-driven rendezvous between PTY EOF and process reaping.
@@ -2672,6 +2743,16 @@ pub struct App {
     /// Panes started as scheduled automation workers. They restore as plain
     /// shells: the headless run's native session is never saved for resume.
     pub(crate) automation_worker_panes: HashSet<PaneId>,
+    resume_watches: HashSet<PaneId>,
+    resume_jobs: HashMap<PaneId, ResumeJob>,
+    resume_saves: Vec<ResumeSave>,
+    /// Panes whose restart hints a saved worktree removal retired while the
+    /// removal still waits on its provider. Saves leave them out until the
+    /// removal finishes, so a closed program cannot return in the meantime.
+    resume_removal_hold: HashSet<PaneId>,
+    /// POSIX native-agent text to type only if a deferred OSC program fails
+    /// to spawn. A successful program launch drops it without sending.
+    pending_native_resume: HashMap<PaneId, String>,
     /// Last terminal content revision announced to backend observers. PTY
     /// readers coalesce wakeups, so the re-arm boundary may need to publish a
     /// newer trailing revision without duplicating the first wake's event.
@@ -2710,6 +2791,12 @@ pub struct App {
     pane_appearance: crate::terminal::appearance::PaneAppearance,
     /// Last foreground-client palette used to resolve the virtual Terminal theme.
     probed_appearance: Option<crate::terminal::appearance::PaneAppearance>,
+    /// Host colors from the foreground display. Pane queries follow these;
+    /// UI derivation uses a copy; unreported colors remain absent for panes.
+    pub(crate) host_terminal_colors: Option<crate::terminal::theme_probe::TerminalColors>,
+    /// Runtime-only theme selected by `theme_follow`. `config.theme` remains
+    /// the saved manual preference.
+    followed_theme: Option<String>,
     /// Built-in, installed, and virtual themes in Settings display order.
     /// Loaded from the shared home-level `themes/` directory; rendering reads
     /// this in-memory snapshot and never touches the filesystem.
@@ -3225,9 +3312,40 @@ pub struct App {
     pub sidebar_bars: Vec<SidebarBar>,
     /// Explicit keyboard ownership for WORKSPACES or AGENTS.
     pub sidebar_focus: Option<SidebarListFocus>,
-    /// Display-order cursors for the two built-in sidebar lists.
+    /// Display-order cursors for the two built-in sidebar lists. Indexes point
+    /// into the current filtered projection, never into a raw creation index.
     pub workspace_cursor: usize,
     pub agent_cursor: usize,
+    /// Runtime-only text queries. They are not persisted and do not cross docks.
+    pub(crate) workspace_query: crate::search::DockTextQuery,
+    pub(crate) agent_query: crate::search::DockTextQuery,
+    /// `/` search. It never changes the filtered projection.
+    pub(crate) workspace_search: crate::search::DockTextQuery,
+    pub(crate) agent_search: crate::search::DockTextQuery,
+    pub(crate) file_search: crate::search::DockTextQuery,
+    workspace_search_origin: Option<String>,
+    agent_search_origin: Option<dock_filter::AgentSelect>,
+    file_search_origin: Option<std::path::PathBuf>,
+    /// Path selected by FILES search. Enter/a ignore a row that slid into the slot.
+    file_located: Option<std::path::PathBuf>,
+    pub(crate) workspace_search_miss: bool,
+    pub(crate) agent_search_miss: bool,
+    pub(crate) file_search_miss: bool,
+    workspace_selected_id: Option<String>,
+    agent_selected: Option<dock_filter::AgentSelect>,
+    workspace_row_cache: dock_filter::RowCache<(usize, bool)>,
+    agent_row_cache: dock_filter::RowCache<AgentDockTarget>,
+    pub(crate) workspace_hit_ids: HashMap<usize, String>,
+    pub(crate) session_hit_ids: HashMap<usize, String>,
+    pub workspace_clear_rect: Option<Rect>,
+    pub workspace_clear_is_search: bool,
+    pub agent_clear_rect: Option<Rect>,
+    pub agent_clear_is_search: bool,
+    pub file_search_clear_rect: Option<Rect>,
+    pub file_filter_clear_rect: Option<Rect>,
+    pub file_clear_is_search: bool,
+    pub diff_clear_rect: Option<Rect>,
+    pub diff_clear_is_search: bool,
     /// The FILES dock (docs/38): the tree model, its scroll region, and the
     /// clickable rect per visible row (`(row index, rect)`), re-set each frame.
     pub file_tree: crate::files::FileTree,
@@ -3239,10 +3357,12 @@ pub struct App {
     pending_file_tree_api: Vec<(PathBuf, crate::ipc::api::ApiRequest)>,
     pub files_area: Rect,
     pub file_tree_rects: Vec<(usize, Rect)>,
+    pub(crate) file_hit_paths: HashMap<usize, PathBuf>,
     /// FILES/DIFF header controls and DIFF list rows (docs/88).
     pub files_mode: crate::diff::FilesMode,
     pub files_mode_rects: Vec<(crate::diff::FilesMode, Rect)>,
     pub diff_row_rects: Vec<(usize, Rect)>,
+    pub(crate) diff_hit_keys: HashMap<usize, crate::diff::DiffKey>,
     /// Visible source rows inside native DIFF panes. A click selects the exact
     /// stack-row identity and old/new side before note actions run.
     pub diff_source_rects: Vec<(PaneId, usize, crate::diff::DiffSide, Rect)>,
@@ -3348,6 +3468,18 @@ pub struct App {
     /// host did not report it; auto-split then uses the documented 2:1 fallback.
     pub cell_width_px: u16,
     pub cell_height_px: u16,
+    /// Shared with pane engines. True only while Kitty graphics are enabled
+    /// and the foreground display has answered OK with a real cell size.
+    pub(crate) host_draw: Arc<std::sync::atomic::AtomicBool>,
+    /// `config.kitty_graphics`. Off skips the graphics parser entirely.
+    kitty_pipeline: Arc<crate::terminal::kitty_graphics::KittyPipeline>,
+    /// The foreground display can draw, independent of `config.kitty_graphics`.
+    host_graphics_ready: bool,
+    /// The client whose frame is being drawn. Passive clients do not replace
+    /// the foreground answer or the shared cell size.
+    render_display: Option<RenderDisplay>,
+    /// Current foreground cell pair, shared before a worker starts its PTY.
+    pub(crate) runtime_cells: Arc<crate::terminal::kitty_graphics::RuntimeCells>,
     // Hit-test geometry from the last render, for mouse clicks.
     pub pane_rects: Vec<(PaneId, Rect)>,
     /// Each pane's **content** rect (inside the border/title) — maps a mouse
@@ -3530,12 +3662,45 @@ fn child_appearance(
     crate::terminal::appearance::PaneAppearance::resolve(theme.mantle, declared, probed)
 }
 
+/// Result of publishing a title from one program-status and OSC 0/2 snapshot.
+pub(crate) struct ConsistentTitleSync {
+    pub presentation_changed: bool,
+    /// The title subscribers and the sidebar actually show changed. A spinner
+    /// frame that strips to the same text does not set this.
+    pub displayed_title_changed: bool,
+}
+
+fn displayed_agent_title(title: String) -> Option<String> {
+    let title = title
+        .chars()
+        .take(160)
+        .map(|character| {
+            if character.is_whitespace() || character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
 impl App {
     pub fn new(cols: u16, rows: u16, app_tx: Sender<AppEvent>) -> Result<App> {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let name = ws_name(&cwd);
 
         let config = crate::config::load();
+        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
+        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
+        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -3545,6 +3710,7 @@ impl App {
         let theme = theme_registry.theme_or_default(&config.theme);
         let pane_appearance = child_appearance(&theme_registry, &config.theme, &theme, None);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let collapsed_docks: HashSet<String> = config.collapsed_docks.iter().cloned().collect();
         let shell = crate::platform::resolve_shell(&config.shell);
@@ -3592,6 +3758,11 @@ impl App {
             backend_labels: HashMap::new(),
             backend_non_restorable: HashSet::new(),
             automation_worker_panes: HashSet::new(),
+            resume_watches: HashSet::new(),
+            resume_jobs: HashMap::new(),
+            resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
+            pending_native_resume: HashMap::new(),
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -3617,6 +3788,8 @@ impl App {
             theme,
             pane_appearance,
             probed_appearance: None,
+            host_terminal_colors: None,
+            followed_theme: None,
             theme_registry,
             catalog,
             config,
@@ -3834,6 +4007,33 @@ impl App {
             sidebar_focus: None,
             workspace_cursor: 0,
             agent_cursor: 0,
+            workspace_query: crate::search::DockTextQuery::default(),
+            agent_query: crate::search::DockTextQuery::default(),
+            workspace_search: crate::search::DockTextQuery::default(),
+            agent_search: crate::search::DockTextQuery::default(),
+            file_search: crate::search::DockTextQuery::default(),
+            workspace_search_origin: None,
+            agent_search_origin: None,
+            file_search_origin: None,
+            file_located: None,
+            workspace_search_miss: false,
+            agent_search_miss: false,
+            file_search_miss: false,
+            workspace_selected_id: None,
+            agent_selected: None,
+            workspace_row_cache: dock_filter::RowCache::default(),
+            agent_row_cache: dock_filter::RowCache::default(),
+            workspace_hit_ids: HashMap::new(),
+            session_hit_ids: HashMap::new(),
+            workspace_clear_rect: None,
+            workspace_clear_is_search: false,
+            agent_clear_rect: None,
+            agent_clear_is_search: false,
+            file_search_clear_rect: None,
+            file_filter_clear_rect: None,
+            file_clear_is_search: false,
+            diff_clear_rect: None,
+            diff_clear_is_search: false,
             // Rooted at nothing; the first detect tick re-roots it to the active
             // node (set_root is a no-op when already correct).
             file_tree: {
@@ -3848,9 +4048,11 @@ impl App {
             pending_file_tree_api: Vec::new(),
             files_area: Rect::ZERO,
             file_tree_rects: Vec::new(),
+            file_hit_paths: HashMap::new(),
             files_mode: crate::diff::FilesMode::Files,
             files_mode_rects: Vec::new(),
             diff_row_rects: Vec::new(),
+            diff_hit_keys: HashMap::new(),
             diff_source_rects: Vec::new(),
             diff_note_rects: Vec::new(),
             preview_link_rects: Vec::new(),
@@ -3859,6 +4061,7 @@ impl App {
             diff_agent_picker: None,
             diff_menu: None,
             pending_diff_api: Vec::new(),
+            runtime_cells,
             views: HashMap::new(),
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -3897,6 +4100,10 @@ impl App {
             last_pane_area: Rect::ZERO,
             cell_width_px: 0,
             cell_height_px: 0,
+            host_draw,
+            kitty_pipeline,
+            host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -3976,11 +4183,19 @@ impl App {
 
     fn from_snapshot(mut snap: SessionSnapshot, app_tx: Sender<AppEvent>) -> Option<App> {
         let config = crate::config::load();
+        let host_draw = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::terminal::kitty_graphics::install_host_draw(host_draw.clone());
+        let kitty_pipeline = Arc::new(crate::terminal::kitty_graphics::KittyPipeline::new(
+            config.kitty_graphics,
+        ));
+        crate::terminal::kitty_graphics::install_kitty_pipeline(kitty_pipeline.clone());
+        let runtime_cells = Arc::new(crate::terminal::kitty_graphics::RuntimeCells::default());
+        crate::terminal::kitty_graphics::install_runtime_source(runtime_cells.clone());
+        crate::terminal::program_resume::set_enabled(config.session.program_resume);
         // Opting out must also reject content written by an older run. Mark the
         // restored app for an immediate save so the on-disk snapshot is scrubbed
         // while layout and native agent resume metadata remain intact.
-        let discarded_pane_screens =
-            !config.session.persist_pane_screen && snap.discard_pane_screens();
+        let mut scrub_snapshot = !config.session.persist_pane_screen && snap.discard_pane_screens();
         let config_baseline = config.clone();
         let files_show_hidden = config.layout.files_show_hidden;
         let agents_active_only = config.agents_active_only;
@@ -4002,6 +4217,8 @@ impl App {
         let mut restored_names: Vec<(String, PaneId)> = Vec::new();
         let mut restored_backend_labels: Vec<(PaneId, String)> = Vec::new();
         let mut automation_worker_panes = HashSet::new();
+        let mut pending_native_resume = HashMap::new();
+        let mut resume_watches = HashSet::new();
         let mut workspaces = Vec::new();
         for ws in snap.workspaces {
             let mut tabs = Vec::new();
@@ -4161,25 +4378,40 @@ impl App {
                     // Resume the native agent session captured at save time (a
                     // precise hook report, or one discovered from the agent's
                     // on-disk store keyed by cwd — see `persist::snapshot`).
-                    // PowerShell can start directly on the resume command.
-                    // POSIX and unrecognised shells start normally and receive
-                    // it through the PTY after interactive profile setup.
+                    // PowerShell and supported POSIX shells start the
+                    // resumed command after their own startup files. Nothing
+                    // is typed into the PTY before the shell is ready.
                     // Re-apply the launch flags captured at save time (docs/62),
                     // unless Settings → General turns that off.
                     // A scheduled worker never resumes, even from a snapshot
                     // that still names a session for it.
                     let agent_session = ps.agent_session.as_ref().filter(|_| !ps.automation_worker);
+                    // A usable OSC 7577 launch replaces guessed agent or shell
+                    // resume. A hint that cannot be launched leaves the native
+                    // agent session in place.
+                    let program_record = ps
+                        .program_resume
+                        .as_ref()
+                        .filter(|_| config.session.program_resume && !ps.automation_worker);
+                    let program_launch = program_record.and_then(|record| {
+                        crate::terminal::program_resume::launch_plan(record, &ps.cwd)
+                    });
+                    // Keep the native session available even when an OSC plan
+                    // exists. It is the fallback if that program fails to spawn,
+                    // and it stays unused when the program starts.
                     let resume = agent_session.and_then(|(agent, sid)| {
                         crate::agent::resume_for(
                             agent,
                             sid,
                             ps.agent_launch.as_deref(),
                             config.resume_launch_flags,
+                            &shell,
                         )
                     });
                     let resume_argv = resume.as_deref().and_then(|r| {
                         crate::platform::shell_run_then_interactive(&shell, r.trim())
                     });
+                    let mut program_started = false;
                     // A module pane re-runs its entrypoint if the module is still
                     // installed + runnable; otherwise it falls back to a shell.
                     let restored = ps.module.as_ref().and_then(|(mid, ep)| {
@@ -4211,7 +4443,8 @@ impl App {
                             let Some((cwd, fallback_cwds)) = cwd_candidates.split_first() else {
                                 continue;
                             };
-                            let pane = match &resume_argv {
+
+                            let spawn_native_or_shell = |screen: Option<&str>| match &resume_argv {
                                 Some(argv) => Pane::spawn_shell_with_deferred(
                                     id,
                                     80,
@@ -4219,9 +4452,13 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     argv,
+                                    &[],
+                                    Vec::new(),
+                                    None,
+                                    None,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )
@@ -4233,13 +4470,77 @@ impl App {
                                     cwd.clone(),
                                     fallback_cwds,
                                     app_tx.clone(),
-                                    ps.screen.as_deref(),
+                                    screen,
                                     &shell,
                                     history_budget_bytes,
                                     pane_appearance,
                                 )),
                             };
-                            let Some(pane) = pane else {
+                            let program = program_launch.as_ref().and_then(|launch| {
+                                use crate::terminal::program_resume::{
+                                    foreground_resume, ResumeLaunchMode,
+                                };
+                                let pane = match &launch.mode {
+                                    ResumeLaunchMode::Direct(argv) => Pane::spawn_program_deferred(
+                                        id,
+                                        80,
+                                        24,
+                                        launch.cwd.clone(),
+                                        &cwd_candidates,
+                                        app_tx.clone(),
+                                        ps.screen.as_deref(),
+                                        argv,
+                                        Some(&shell),
+                                        resume_argv.as_deref(),
+                                        history_budget_bytes,
+                                        pane_appearance,
+                                    )
+                                    .ok()?,
+                                    ResumeLaunchMode::Shell(argv) => {
+                                        let prepared = foreground_resume(
+                                            &shell,
+                                            argv,
+                                            &launch.cwd,
+                                            resume.as_deref().map(|text| (text, cwd.as_path())),
+                                        )?;
+                                        let pane = Pane::spawn_shell_with_deferred(
+                                            id,
+                                            80,
+                                            24,
+                                            launch.cwd.clone(),
+                                            &[],
+                                            app_tx.clone(),
+                                            ps.screen.as_deref(),
+                                            &shell,
+                                            &prepared.argv,
+                                            &prepared.extra_env,
+                                            prepared.cleanup,
+                                            Some(&cwd_candidates),
+                                            resume_argv.as_deref(),
+                                            history_budget_bytes,
+                                            pane_appearance,
+                                        )
+                                        .ok()?;
+                                        pane.resume()
+                                            .lock()
+                                            .ok()?
+                                            .track_foreground_marker(prepared.live_path);
+                                        pane
+                                    }
+                                };
+                                pane.resume()
+                                    .lock()
+                                    .ok()?
+                                    .install_private(program_record?.clone());
+                                Some(pane)
+                            });
+                            program_started = program.is_some();
+                            if program_started {
+                                resume_watches.insert(id);
+                            }
+                            let Some(pane) =
+                                program.or_else(|| spawn_native_or_shell(ps.screen.as_deref()))
+                            else {
                                 continue;
                             };
                             (pane, None)
@@ -4255,9 +4556,10 @@ impl App {
                     // the two are indistinguishable.
                     if let Some((agent, sid)) = &ps.agent_session {
                         let how = match (&resume, direct_resume) {
-                            (Some(_), true) => "argv",   // the shell starts on it
-                            (Some(_), false) => "typed", // sent through the PTY
-                            (None, _) => "none",         // no resume command exists
+                            _ if program_started => "program", // an OSC 7577 launch won
+                            (Some(_), true) => "argv",         // the shell starts on it
+                            (Some(_), false) => "typed",       // sent through the PTY
+                            (None, _) => "none",               // no resume command exists
                         };
                         crate::persist::log_event(&format!(
                             "restore pane={} agent={agent} session={sid} resume={how}",
@@ -4275,10 +4577,21 @@ impl App {
                             agent: agent.clone(),
                             session_id: sid.clone(),
                         });
-                        if !direct_resume {
-                            if let Some(r) = &resume {
-                                pane.send(r.as_bytes());
+                        if resume_argv.is_none() && !module_panes.contains_key(&id) {
+                            if let Some(text) = resume {
+                                if program_started {
+                                    pending_native_resume.insert(id, text);
+                                } else {
+                                    pane.send(text.as_bytes());
+                                }
                             }
+                        }
+                    }
+                    if ps.program_resume.is_some() {
+                        // Even a disabled or unusable hint may still be on disk.
+                        scrub_snapshot |= !program_started;
+                        if let Ok(mut resume) = pane.resume().lock() {
+                            resume.may_be_saved = true;
                         }
                     }
                     panes.insert(id, pane);
@@ -4354,6 +4667,7 @@ impl App {
 
         crate::layout::set_gaps(config.layout.col_gap, config.layout.row_gap);
         let catalog = crate::i18n::by_code(&config.language);
+        crate::terminal::kitty_graphics::set_hidden_image_marker(catalog.image_hidden);
         let sidebars = Sidebars::from_config(&config.sidebars());
         let collapsed_docks: HashSet<String> = config.collapsed_docks.iter().cloned().collect();
         let mut bar = crate::bar::BarState::default();
@@ -4377,6 +4691,11 @@ impl App {
             backend_labels,
             backend_non_restorable: HashSet::new(),
             automation_worker_panes,
+            resume_watches,
+            resume_jobs: HashMap::new(),
+            resume_saves: Vec::new(),
+            resume_removal_hold: HashSet::new(),
+            pending_native_resume,
             backend_published_revisions: HashMap::new(),
             backend_revision_waits: HashMap::new(),
             last_backend_wait_scan: Instant::now(),
@@ -4392,6 +4711,8 @@ impl App {
             theme,
             pane_appearance,
             probed_appearance: None,
+            host_terminal_colors: None,
+            followed_theme: None,
             theme_registry,
             catalog,
             config,
@@ -4476,7 +4797,7 @@ impl App {
             zoomed: false,
             should_quit: false,
             server_mode: false,
-            session_dirty: discarded_pane_screens,
+            session_dirty: scrub_snapshot,
             events: api::new_bus(),
             orch: crate::orch::OrchState::load(),
             task_gates_inflight: HashMap::new(),
@@ -4532,7 +4853,7 @@ impl App {
             named_session_close_rect: None,
             named_session_row_rects: Vec::new(),
             named_session_generation: 0,
-            persist_session_now: discarded_pane_screens,
+            persist_session_now: scrub_snapshot,
             force_redraw: false,
             pending_notify: Vec::new(),
             pending_sound: None,
@@ -4609,6 +4930,33 @@ impl App {
             sidebar_focus: None,
             workspace_cursor: 0,
             agent_cursor: 0,
+            workspace_query: crate::search::DockTextQuery::default(),
+            agent_query: crate::search::DockTextQuery::default(),
+            workspace_search: crate::search::DockTextQuery::default(),
+            agent_search: crate::search::DockTextQuery::default(),
+            file_search: crate::search::DockTextQuery::default(),
+            workspace_search_origin: None,
+            agent_search_origin: None,
+            file_search_origin: None,
+            file_located: None,
+            workspace_search_miss: false,
+            agent_search_miss: false,
+            file_search_miss: false,
+            workspace_selected_id: None,
+            agent_selected: None,
+            workspace_row_cache: dock_filter::RowCache::default(),
+            agent_row_cache: dock_filter::RowCache::default(),
+            workspace_hit_ids: HashMap::new(),
+            session_hit_ids: HashMap::new(),
+            workspace_clear_rect: None,
+            workspace_clear_is_search: false,
+            agent_clear_rect: None,
+            agent_clear_is_search: false,
+            file_search_clear_rect: None,
+            file_filter_clear_rect: None,
+            file_clear_is_search: false,
+            diff_clear_rect: None,
+            diff_clear_is_search: false,
             // Rooted at nothing; the first detect tick re-roots it to the active
             // node (set_root is a no-op when already correct).
             file_tree: {
@@ -4623,9 +4971,11 @@ impl App {
             pending_file_tree_api: Vec::new(),
             files_area: Rect::ZERO,
             file_tree_rects: Vec::new(),
+            file_hit_paths: HashMap::new(),
             files_mode: crate::diff::FilesMode::Files,
             files_mode_rects: Vec::new(),
             diff_row_rects: Vec::new(),
+            diff_hit_keys: HashMap::new(),
             diff_source_rects: Vec::new(),
             diff_note_rects: Vec::new(),
             preview_link_rects: Vec::new(),
@@ -4634,6 +4984,7 @@ impl App {
             diff_agent_picker: None,
             diff_menu: None,
             pending_diff_api: Vec::new(),
+            runtime_cells,
             views,
             editor_files: HashMap::new(),
             recent_files: VecDeque::new(),
@@ -4672,6 +5023,10 @@ impl App {
             last_pane_area: Rect::ZERO,
             cell_width_px: 0,
             cell_height_px: 0,
+            host_draw,
+            kitty_pipeline,
+            host_graphics_ready: false,
+            render_display: None,
             pane_rects: Vec::new(),
             pane_content_rects: Vec::new(),
             rendered_hyperlinks: Vec::new(),
@@ -4744,34 +5099,151 @@ impl App {
         }
     }
 
-    /// Apply colors reported by the terminal displaying the foreground client.
-    pub fn apply_terminal_colors(&mut self, colors: &crate::terminal::theme_probe::TerminalColors) {
-        self.probed_appearance =
-            Some(crate::terminal::appearance::PaneAppearance::from_terminal_colors(colors));
-        let derived = crate::ui::theme::Theme::from_terminal(colors);
-        self.set_effective_theme("terminal", derived);
+    /// OSC palette probes block attach on terminals that never answer. Ask only
+    /// when the UI theme is Terminal or automatic light/dark switching is on.
+    pub(crate) fn wants_host_color_probe(&self) -> bool {
+        self.config.theme == "terminal" || self.config.theme_follow.auto_switch
     }
 
-    /// Install one resolved UI theme and broadcast its pane appearance through
-    /// the VT interface. Keeping both mutations here prevents config, Settings,
-    /// and terminal-probe paths from leaving child query state stale.
-    pub(crate) fn set_effective_theme(&mut self, theme_id: &str, mut theme: Theme) {
-        let appearance = child_appearance(
-            &self.theme_registry,
-            theme_id,
-            &theme,
-            self.probed_appearance,
-        );
+    /// Apply colors reported by the terminal displaying the foreground client.
+    ///
+    /// The Terminal UI theme stays on Reset and ANSI indexes so the host palette
+    /// can redraw it. A manual theme is left alone unless `theme_follow.auto_switch`
+    /// selects a known theme. Pane queries retain the probed host colors.
+    pub fn apply_terminal_colors(
+        &mut self,
+        colors: &crate::terminal::theme_probe::TerminalColors,
+    ) -> bool {
+        let host_changed = self.install_host_colors(colors);
+        let ui_changed = self.apply_host_ui(colors);
+        host_changed || ui_changed
+    }
+
+    fn install_host_colors(
+        &mut self,
+        colors: &crate::terminal::theme_probe::TerminalColors,
+    ) -> bool {
+        if self.host_terminal_colors.as_ref() == Some(colors) {
+            return false;
+        }
+        let appearance = crate::terminal::appearance::PaneAppearance::from_terminal_colors(colors);
+        self.host_terminal_colors = Some(colors.clone());
+        self.probed_appearance = Some(appearance);
         self.pane_appearance = appearance;
         for pane in self.panes.values() {
             if let Ok(mut engine) = pane.engine.lock() {
                 engine.set_appearance(appearance);
             }
         }
+        true
+    }
+
+    /// Choose the UI theme for a host appearance without persisting over the
+    /// user's manual selection.
+    fn apply_host_ui(&mut self, colors: &crate::terminal::theme_probe::TerminalColors) -> bool {
+        if self.config.theme_follow.auto_switch {
+            let name = match crate::terminal::appearance::ColorScheme::from_terminal_colors(colors)
+            {
+                crate::terminal::appearance::ColorScheme::Dark => {
+                    self.config.theme_follow.dark.as_str()
+                }
+                crate::terminal::appearance::ColorScheme::Light => {
+                    self.config.theme_follow.light.as_str()
+                }
+            };
+            let name = name.to_string();
+            if let Some(theme) = self.theme_registry.theme(&name) {
+                let changed = self.followed_theme.as_deref() != Some(name.as_str());
+                self.followed_theme = Some(name.clone());
+                return self.set_effective_theme(&name, theme) || changed;
+            }
+        } else {
+            self.followed_theme = None;
+            return self.install_configured_theme(colors);
+        }
+        if self.config.theme == "terminal" {
+            return self.set_effective_theme("terminal", Theme::terminal_native());
+        }
+        false
+    }
+
+    fn install_configured_theme(
+        &mut self,
+        _colors: &crate::terminal::theme_probe::TerminalColors,
+    ) -> bool {
+        let theme_id = self.config.theme.clone();
+        if theme_id == "terminal" {
+            return self.set_effective_theme("terminal", Theme::terminal_native());
+        }
+        let Some(theme) = self.theme_registry.theme(&theme_id) else {
+            return false;
+        };
+        self.set_effective_theme(&theme_id, theme)
+    }
+
+    /// Drop host-derived pane colors for a display that explicitly has none.
+    ///
+    /// Child-set foreground and background stay in the terminal engine. The
+    /// saved theme is restored without writing an automatic follow choice.
+    pub(crate) fn clear_host_terminal_colors(&mut self) -> bool {
+        let had_colors = self.host_terminal_colors.take().is_some();
+        let had_probe = self.probed_appearance.take().is_some();
+        self.followed_theme = None;
+        let theme_id = self.config.theme.clone();
+        let restored = if theme_id == "terminal" {
+            self.set_effective_theme("terminal", Theme::terminal_native())
+        } else if let Some(theme) = self.theme_registry.theme(&theme_id) {
+            self.set_effective_theme(&theme_id, theme)
+        } else {
+            let theme = self.theme_registry.theme_or_default(&theme_id);
+            self.set_effective_theme(&theme_id, theme)
+        };
+        had_colors || had_probe || restored
+    }
+
+    pub(crate) fn effective_theme_id(&self) -> &str {
+        self.followed_theme
+            .as_deref()
+            .unwrap_or(self.config.theme.as_str())
+    }
+
+    /// Install one resolved UI theme. Host pane colors, once known, stay on
+    /// the host palette instead of being replaced by this theme's RGB.
+    pub(crate) fn set_effective_theme(&mut self, theme_id: &str, mut theme: Theme) -> bool {
+        if self
+            .followed_theme
+            .as_deref()
+            .is_some_and(|followed| followed != theme_id)
+        {
+            self.followed_theme = None;
+        }
+        if theme_id == "terminal" {
+            // Indexed and Reset colors follow the host palette immediately.
+            // A probed RGB snapshot would stay on screen until the next redraw.
+            theme = Theme::terminal_native();
+        }
+        if self.host_terminal_colors.is_none() {
+            let appearance = child_appearance(
+                &self.theme_registry,
+                theme_id,
+                &theme,
+                self.probed_appearance,
+            );
+            self.pane_appearance = appearance;
+            for pane in self.panes.values() {
+                if let Ok(mut engine) = pane.engine.lock() {
+                    engine.set_appearance(appearance);
+                }
+            }
+        }
         if self.downsample {
             theme = theme.to_256();
         }
+        if self.theme == theme {
+            return false;
+        }
         self.theme = theme;
+        true
     }
 
     /// Set a sidebar's width, clamped to the supported range, and persist.
@@ -4841,7 +5313,11 @@ impl App {
         }
         self.agents_active_only = active_only;
         self.agents_scroll = 0;
-        self.agent_cursor = 0;
+        let rows = self.filtered_agent_targets();
+        self.align_agent_cursor(&rows);
+        if self.agent_selected.is_none() {
+            self.remember_agent_selection(&rows);
+        }
         true
     }
 
@@ -4873,7 +5349,11 @@ impl App {
         }
         self.agents_this_workspace = this_workspace;
         self.agents_scroll = 0;
-        self.agent_cursor = 0;
+        let rows = self.filtered_agent_targets();
+        self.align_agent_cursor(&rows);
+        if self.agent_selected.is_none() {
+            self.remember_agent_selection(&rows);
+        }
         true
     }
 
@@ -4917,7 +5397,12 @@ impl App {
         }
         self.files_focused = false;
         self.sidebar_focus = Some(SidebarListFocus::Workspaces);
-        self.workspace_cursor = self.workspace_display_position(self.active_ws).unwrap_or(0);
+        let rows = self.filtered_workspace_rows();
+        self.workspace_cursor = rows
+            .iter()
+            .position(|(index, _)| *index == self.active_ws)
+            .unwrap_or(0);
+        self.remember_workspace_selection(&rows);
     }
 
     /// Give normal-mode keyboard input to the AGENTS list. The cursor starts at
@@ -4933,18 +5418,27 @@ impl App {
             .get(self.active_ws)
             .and_then(|workspace| workspace.tabs.get(workspace.active_tab))
             .map(|tab| tab.layout.focus);
-        let rows = self.agent_dock_targets();
+        let rows = self.filtered_agent_targets();
         self.agent_cursor = current
             .and_then(|pane| {
                 rows.iter()
                     .position(|target| *target == AgentDockTarget::Live(pane))
             })
             .unwrap_or_else(|| self.agent_cursor.min(rows.len().saturating_sub(1)));
+        self.remember_agent_selection(&rows);
     }
 
     /// Build the AGENTS rows in the same order as the renderer. This runs only
     /// for explicit keyboard input, not on the app loop or detection path.
     pub fn agent_dock_targets(&self) -> Vec<AgentDockTarget> {
+        self.agent_rows(true)
+    }
+
+    /// `include_program_reporters` adds the program-status rows the dock paints.
+    /// The text filter uses that wider set so the keyboard projection and the
+    /// pixels stay the same list. Elsewhere is always retained: workspace scope
+    /// does not hide blocked agents in other workspaces.
+    fn agent_rows(&self, include_program_reporters: bool) -> Vec<AgentDockTarget> {
         let scoped = self.agents_scope_active();
         let mut live = Vec::new();
         let mut blocked_elsewhere = Vec::new();
@@ -4955,12 +5449,12 @@ impl App {
                     let Some(status) = self.status.get(&pane) else {
                         continue;
                     };
-                    if !self.manifests.is_agent(&status.agent) && status.agent_session.is_none() {
-                        continue;
-                    }
-                    if visible {
+                    let recognized =
+                        self.manifests.is_agent(&status.agent) || status.agent_session.is_some();
+                    let program = include_program_reporters && self.is_status_reporter_pane(pane);
+                    if visible && (recognized || program) {
                         live.push(pane);
-                    } else if status.state == State::Blocked {
+                    } else if recognized && status.state == State::Blocked {
                         blocked_elsewhere.push(pane);
                     }
                 }
@@ -5059,42 +5553,123 @@ impl App {
             .min(len.saturating_sub(1));
     }
 
-    /// Keyboard navigation for WORKSPACES, mirroring FILES and DIFF.
+    /// Keyboard navigation for WORKSPACES. `/` searches the current projection
+    /// without hiding rows. `\` hides non-matching rows. Esc cancels an edit,
+    /// then clears search, then clears the filter, then leaves. `q` leaves
+    /// immediately. While editing, `/`, `\`, `n`, and letters are query text.
     pub fn handle_workspaces_key(&mut self, key: KeyEvent) -> bool {
-        // Filters, scope, and the row menu act once per press.
-        if is_key_repeat(&key) && key.code == KeyCode::Char('a') {
+        if self.workspace_search.editing() {
+            if self.prefix_while_editing(&key) {
+                return true;
+            }
+            match dock_filter::edit_query(&mut self.workspace_search, &key) {
+                dock_filter::QueryEdit::Updated => self.locate_workspace_search(true, true),
+                dock_filter::QueryEdit::Canceled => {
+                    self.workspace_selected_id = self.workspace_search_origin.clone();
+                    let rows = self.filtered_workspace_rows();
+                    self.align_workspace_cursor(&rows);
+                    self.workspace_search_miss = false;
+                }
+                dock_filter::QueryEdit::Committed | dock_filter::QueryEdit::Ignored => {}
+            }
             return true;
         }
-        let order = self.workspace_display_order();
+        if self.workspace_query.editing() {
+            if self.prefix_while_editing(&key) {
+                return true;
+            }
+            match dock_filter::edit_query(&mut self.workspace_query, &key) {
+                dock_filter::QueryEdit::Updated
+                | dock_filter::QueryEdit::Canceled
+                | dock_filter::QueryEdit::Committed => {
+                    let rows = self.filtered_workspace_rows();
+                    self.align_workspace_cursor(&rows);
+                }
+                dock_filter::QueryEdit::Ignored => {}
+            }
+            return true;
+        }
+        if dock_filter::action_repeat(&key, &['a'])
+            || (is_key_repeat(&key)
+                && (dock_filter::is_list_search_key(&key) || dock_filter::is_list_filter_key(&key)))
+        {
+            return true;
+        }
+        let order = self.filtered_workspace_rows();
+        self.align_workspace_cursor(&order);
+        if dock_filter::is_list_search_key(&key) {
+            self.workspace_search_origin = self.workspace_selected_id.clone();
+            self.workspace_search_miss = false;
+            self.workspace_search.begin();
+            return true;
+        }
+        if dock_filter::is_list_filter_key(&key) {
+            self.workspace_query.begin();
+            return true;
+        }
+        if self.workspace_search.active() {
+            if let Some(forward) = dock_filter::search_step_key(&key) {
+                self.locate_workspace_search(forward, false);
+                return true;
+            }
+        }
         let page = (usize::from(self.workspaces_area.height) / 2).max(1) as isize;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.sidebar_focus = None,
+            KeyCode::Esc => {
+                if self.workspace_search.active() {
+                    self.workspace_search.clear_committed();
+                    self.workspace_search_miss = false;
+                } else if self.workspace_query.active() {
+                    self.workspace_query.clear_committed();
+                    let rows = self.filtered_workspace_rows();
+                    self.align_workspace_cursor(&rows);
+                } else {
+                    self.sidebar_focus = None;
+                }
+            }
+            KeyCode::Char('q') => self.sidebar_focus = None,
             KeyCode::Up | KeyCode::Char('k') => {
-                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), -1)
+                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), -1);
+                self.remember_workspace_selection(&order);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), 1)
+                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), 1);
+                self.remember_workspace_selection(&order);
             }
             KeyCode::PageUp => {
-                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), -page)
+                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), -page);
+                self.remember_workspace_selection(&order);
             }
             KeyCode::PageDown => {
-                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), page)
+                Self::move_sidebar_cursor(&mut self.workspace_cursor, order.len(), page);
+                self.remember_workspace_selection(&order);
             }
-            KeyCode::Home | KeyCode::Char('g') => self.workspace_cursor = 0,
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.workspace_cursor = 0;
+                self.remember_workspace_selection(&order);
+            }
             KeyCode::End | KeyCode::Char('G') => {
-                self.workspace_cursor = order.len().saturating_sub(1)
+                self.workspace_cursor = order.len().saturating_sub(1);
+                self.remember_workspace_selection(&order);
             }
             KeyCode::Enter => {
                 if let Some(&(workspace, _)) = order.get(self.workspace_cursor) {
-                    let tab = self.workspaces[workspace].active_tab;
-                    let pane = self.workspaces[workspace].tabs[tab].layout.focus;
-                    self.focus_location(workspace, tab, pane);
-                    self.sidebar_focus = None;
+                    if self.workspace_row_selected(workspace) {
+                        if let Some(workspace) = self.workspaces.get(workspace) {
+                            let tab = workspace.active_tab;
+                            let pane = workspace.tabs[tab].layout.focus;
+                            let index = order[self.workspace_cursor].0;
+                            self.focus_location(index, tab, pane);
+                            self.sidebar_focus = None;
+                        }
+                    }
                 }
             }
             KeyCode::Char('a') => {
                 if let Some(&(workspace, _)) = order.get(self.workspace_cursor) {
+                    if !self.workspace_row_selected(workspace) {
+                        return true;
+                    }
                     let anchor = self
                         .ws_rects
                         .iter()
@@ -5115,50 +5690,152 @@ impl App {
         true
     }
 
-    /// Keyboard navigation for AGENTS. `f` changes All/Active and `s` changes
-    /// workspace scope; row activation matches the existing mouse behavior.
+    /// Keyboard navigation for AGENTS. `/` searches the rows that remain after
+    /// scope, All/Active, and `\`. `\` hides non-matching rows. Lowercase `f`
+    /// changes All/Active and `s` changes workspace scope. Search cannot select
+    /// the blocked-elsewhere attention row.
     pub fn handle_agents_key(&mut self, key: KeyEvent) -> bool {
-        // Filters, scope, and the row menu act once per press.
-        if is_key_repeat(&key) && matches!(key.code, KeyCode::Char('a' | 'f' | 's')) {
+        if self.agent_search.editing() {
+            if self.prefix_while_editing(&key) {
+                return true;
+            }
+            match dock_filter::edit_query(&mut self.agent_search, &key) {
+                dock_filter::QueryEdit::Updated => self.locate_agent_search(true, true),
+                dock_filter::QueryEdit::Canceled => {
+                    self.agent_selected = self.agent_search_origin.clone();
+                    let rows = self.filtered_agent_targets();
+                    self.align_agent_cursor(&rows);
+                    self.agent_search_miss = false;
+                }
+                dock_filter::QueryEdit::Committed | dock_filter::QueryEdit::Ignored => {}
+            }
             return true;
         }
-        let rows = self.agent_dock_targets();
+        if self.agent_query.editing() {
+            if self.prefix_while_editing(&key) {
+                return true;
+            }
+            match dock_filter::edit_query(&mut self.agent_query, &key) {
+                dock_filter::QueryEdit::Updated
+                | dock_filter::QueryEdit::Canceled
+                | dock_filter::QueryEdit::Committed => {
+                    let rows = self.filtered_agent_targets();
+                    self.align_agent_cursor(&rows);
+                }
+                dock_filter::QueryEdit::Ignored => {}
+            }
+            return true;
+        }
+        if dock_filter::action_repeat(&key, &['a', 'f', 's'])
+            || (is_key_repeat(&key)
+                && (dock_filter::is_list_search_key(&key) || dock_filter::is_list_filter_key(&key)))
+        {
+            return true;
+        }
+        let rows = self.filtered_agent_targets();
+        self.align_agent_cursor(&rows);
+        if dock_filter::is_list_search_key(&key) {
+            self.agent_search_origin = self.agent_selected.clone();
+            self.agent_search_miss = false;
+            self.agent_search.begin();
+            return true;
+        }
+        if dock_filter::is_list_filter_key(&key) {
+            self.agent_query.begin();
+            return true;
+        }
+        match dock_filter::command_letter(&key) {
+            Some('f') => {
+                self.set_agents_filter(!self.agents_active_only);
+                let rows = self.filtered_agent_targets();
+                self.align_agent_cursor(&rows);
+                return true;
+            }
+            Some('s') => {
+                self.set_agents_scope(!self.agents_this_workspace);
+                let rows = self.filtered_agent_targets();
+                self.align_agent_cursor(&rows);
+                return true;
+            }
+            _ => {}
+        }
+        if self.agent_search.active() {
+            if let Some(forward) = dock_filter::search_step_key(&key) {
+                self.locate_agent_search(forward, false);
+                return true;
+            }
+        }
         let page = (usize::from(self.agents_area.height) / 2).max(1) as isize;
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.sidebar_focus = None,
+            KeyCode::Esc => {
+                if self.agent_search.active() {
+                    self.agent_search.clear_committed();
+                    self.agent_search_miss = false;
+                } else if self.agent_query.active() {
+                    self.agent_query.clear_committed();
+                    let rows = self.filtered_agent_targets();
+                    self.align_agent_cursor(&rows);
+                } else {
+                    self.sidebar_focus = None;
+                }
+            }
+            KeyCode::Char('q') => self.sidebar_focus = None,
             KeyCode::Up | KeyCode::Char('k') => {
-                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), -1)
+                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), -1);
+                self.remember_agent_selection(&rows);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), 1)
+                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), 1);
+                self.remember_agent_selection(&rows);
             }
-            KeyCode::PageUp => Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), -page),
+            KeyCode::PageUp => {
+                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), -page);
+                self.remember_agent_selection(&rows);
+            }
             KeyCode::PageDown => {
-                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), page)
+                Self::move_sidebar_cursor(&mut self.agent_cursor, rows.len(), page);
+                self.remember_agent_selection(&rows);
             }
-            KeyCode::Home | KeyCode::Char('g') => self.agent_cursor = 0,
-            KeyCode::End | KeyCode::Char('G') => self.agent_cursor = rows.len().saturating_sub(1),
-            KeyCode::Char('f') => {
-                self.set_agents_filter(!self.agents_active_only);
+            KeyCode::Home | KeyCode::Char('g') => {
                 self.agent_cursor = 0;
+                self.remember_agent_selection(&rows);
             }
-            KeyCode::Char('s') => {
-                self.set_agents_scope(!self.agents_this_workspace);
-                self.agent_cursor = 0;
+            KeyCode::End | KeyCode::Char('G') => {
+                self.agent_cursor = rows.len().saturating_sub(1);
+                self.remember_agent_selection(&rows);
             }
             KeyCode::Enter => {
                 if let Some(target) = rows.get(self.agent_cursor).cloned() {
-                    self.sidebar_focus = None;
-                    self.activate_agent_dock_target(target);
+                    if self.agent_row_selected(&target) {
+                        self.sidebar_focus = None;
+                        self.activate_agent_dock_target(target);
+                    }
                 }
             }
             KeyCode::Char('a') => {
                 if let Some(target) = rows.get(self.agent_cursor).cloned() {
-                    self.open_agent_dock_action(target);
+                    if self.agent_row_selected(&target) {
+                        self.open_agent_dock_action(target);
+                    }
                 }
             }
             _ => {}
         }
+        true
+    }
+
+    /// The configured prefix still leaves a dock, including while a query is
+    /// being edited. The in-progress query is kept.
+    fn prefix_while_editing(&mut self, key: &KeyEvent) -> bool {
+        if !self.prefix.matches(key) {
+            return false;
+        }
+        self.workspace_query.commit();
+        self.agent_query.commit();
+        self.workspace_search.commit();
+        self.agent_search.commit();
+        self.sidebar_focus = None;
+        self.mode = Mode::Prefix;
         true
     }
 
@@ -5432,20 +6109,60 @@ impl App {
     /// owe one more render for the tail of a burst. Non-short-circuiting `|`:
     /// every flag must be consumed.
     pub fn rearm_pty_notify(&mut self) -> bool {
-        let mut changed = false;
+        let mut output = Vec::new();
+        let mut resume_ids = Vec::new();
         for (id, pane) in &self.panes {
-            if !pane.take_data_pending() {
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if !data && !resume {
                 continue;
             }
-            changed = true;
-            if let Some(store) = pane.take_pending_program_status() {
-                if let Some(status) = self.status.get_mut(id) {
-                    status.sync_program_status(store, &self.manifests);
-                    self.detection_dirty.insert(*id);
+            if data {
+                output.push(*id);
+                if let Some(store) = pane.take_pending_program_status() {
+                    if let Some(status) = self.status.get_mut(id) {
+                        status.sync_program_status(store, &self.manifests);
+                        self.detection_dirty.insert(*id);
+                    }
                 }
             }
+            if resume {
+                resume_ids.push(*id);
+            }
         }
-        changed
+        for id in output.iter().chain(resume_ids.iter()) {
+            self.collect_program_resume(*id);
+        }
+        for id in &output {
+            self.request_program_status_cleanup_scan(*id);
+        }
+        !output.is_empty()
+    }
+
+    /// Detached servers scan processes only on demand. An interrupted OSC 7501
+    /// reporter never sends its clear, so output from a pane that still holds
+    /// current reports (including the shell prompt after the reporter exits)
+    /// demands the throttled scan that removes them. Called at every output
+    /// boundary: the `PtyData` wake, a status-only wake, and the re-arm that
+    /// consumes bytes arriving while a wake was still armed. The demand does
+    /// not depend on attachment: a client can detach in the same pass, and an
+    /// attached server already scans after output at the same interval.
+    pub(crate) fn request_program_status_cleanup_scan(&mut self, id: PaneId) {
+        if self.proc_scan_requested
+            || !self
+                .status
+                .get(&id)
+                .and_then(|status| status.program_status.as_ref())
+                .is_some_and(|store| store.has_current_reports())
+        {
+            return;
+        }
+        self.proc_scan_requested = true;
+        // Give a new demand the bounded retry for a failed snapshot, but do
+        // not refill the budget of a scan that is already in flight.
+        if !self.proc_scan_inflight {
+            self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+        }
     }
 
     /// Re-arm PTY notifications while distinguishing output visible in the
@@ -5462,66 +6179,99 @@ impl App {
         let mut visible = false;
         let mut background = false;
         let mut title_changed = false;
-        let mut changed = Vec::new();
-        let mut status_events = Vec::new();
-        for (id, pane) in &self.panes {
-            // Clear the wake flag before taking metadata. A reader that races
+        let mut pending = Vec::new();
+        let mut resumed = Vec::new();
+        for (&id, pane) in &self.panes {
+            // Clear the wake flags before taking metadata. A reader that races
             // after this boundary will send a fresh wake rather than park a
             // final report behind an already-consumed notification.
-            if !pane.take_data_pending() {
-                continue;
+            let data = pane.take_data_pending();
+            let resume = pane.take_resume_pending();
+            if data {
+                let hidden = !layout.is_some_and(|layout| layout.contains(id));
+                visible |= !hidden;
+                background |= hidden;
+                pending.push((id, hidden));
             }
-            if let Some(store) = pane.take_pending_program_status() {
-                status_events.push((*id, store));
-            }
-            changed.push(*id);
-            if layout.is_some_and(|layout| layout.contains(*id)) {
-                visible = true;
-            } else {
-                background = true;
-                title_changed |= self.hidden_title_changed(*id);
+            if data || resume {
+                resumed.push(id);
             }
         }
-        for (id, store) in status_events {
-            // Hidden-pane sidebar rows only need a repaint when the summary
-            // they draw changed; a repeated progress report does not.
-            title_changed |= self.sync_program_status(id, store);
+        for &(id, hidden) in &pending {
+            let sync = self.sync_consistent_program_title(id);
+            title_changed |= sync.presentation_changed
+                || (hidden && self.config.layout.agent_title && sync.displayed_title_changed);
         }
         // A reader can append more bytes while its wake flag is already set.
         // Publish at the re-arm boundary so backend observers receive that
         // final revision even when no later command produces another wake.
-        for id in changed {
+        for id in resumed {
+            self.collect_program_resume(id);
+        }
+        for (id, _) in pending {
+            self.request_program_status_cleanup_scan(id);
+            // Include any trailing revision coalesced behind the original wake.
             self.backend_output_changed(id);
         }
         (visible, background, title_changed)
     }
 
-    pub(crate) fn hidden_title_changed(&self, id: PaneId) -> bool {
-        let changed = self.agent_session_title_changed(id);
-        self.config.layout.agent_title && changed
+    /// Apply a pending OSC 7501 store and publish the title resolved from the
+    /// OSC 0/2 text captured in the same snapshot.
+    pub(crate) fn sync_consistent_program_title(&mut self, id: PaneId) -> ConsistentTitleSync {
+        self.sync_program_title(id, false)
     }
 
-    /// Report whether an agent's OSC title generation moved, and announce
-    /// `agent.title_changed` only when the displayed title actually changed.
-    /// Agents such as Claude Code animate a spinner in front of their title
-    /// many times a second; the displayed title drops that icon, so those
-    /// frames must not flood subscribers with identical events.
-    pub(crate) fn agent_session_title_changed(&self, id: PaneId) -> bool {
+    /// Identity, authority or acknowledgement can change the selected title
+    /// without any new terminal output. Resolve it even on a quiet generation.
+    pub(crate) fn publish_agent_session_title_if_changed(&mut self, id: PaneId) -> bool {
+        self.sync_program_title(id, true).displayed_title_changed
+    }
+
+    fn sync_program_title(&mut self, id: PaneId, force: bool) -> ConsistentTitleSync {
+        let snapshot = self
+            .panes
+            .get(&id)
+            .map(|pane| pane.take_title_snapshot(self.is_agent_pane(id), force))
+            .unwrap_or_default();
+        let presentation_changed = snapshot
+            .pending_status
+            .is_some_and(|store| self.apply_program_status(id, store));
+        let displayed_title_changed = (force
+            || presentation_changed
+            || snapshot.title_generation_changed)
+            && self
+                .publish_agent_session_title_with_terminal(id, snapshot.terminal_title.as_deref());
+        ConsistentTitleSync {
+            presentation_changed,
+            displayed_title_changed,
+        }
+    }
+
+    fn publish_agent_session_title_with_terminal(
+        &self,
+        id: PaneId,
+        terminal_title: Option<&str>,
+    ) -> bool {
         let Some(pane) = self.panes.get(&id) else {
             return false;
         };
-        if !self.is_agent_pane(id) || !pane.take_title_change() {
+        if !self.is_agent_pane(id) {
+            pane.note_published_title(&None);
             return false;
         }
-        let title = self.agent_session_title(id);
+        let title = self
+            .pane_title_with_terminal(id, terminal_title)
+            .and_then(displayed_agent_title);
         if pane.note_published_title(&title) {
             crate::ipc::api::publish_event(
                 &self.events,
                 "agent.title_changed",
                 json!({"pane": id.0.to_string(), "title": title}),
             );
+            return true;
         }
-        true
+        false
     }
 
     /// The live agent session title every public projection shares: the
@@ -5533,21 +6283,7 @@ impl App {
         self.is_agent_pane(id)
             .then(|| self.pane_title(id))
             .flatten()
-            .and_then(|title| {
-                let title = title
-                    .chars()
-                    .take(160)
-                    .map(|character| {
-                        if character.is_whitespace() || character.is_control() {
-                            ' '
-                        } else {
-                            character
-                        }
-                    })
-                    .collect::<String>();
-                let title = title.trim();
-                (!title.is_empty()).then(|| title.to_string())
-            })
+            .and_then(displayed_agent_title)
     }
 
     /// Whether any PTY reader is currently coalescing an output notification.
@@ -5843,6 +6579,48 @@ impl App {
     pub(crate) fn set_client_cell_pixels(&mut self, width: u16, height: u16) {
         self.cell_width_px = width;
         self.cell_height_px = height;
+        // In-flight workers and running engines share this current pair. No
+        // engine lock or passive rendering projection participates in updates.
+        self.runtime_cells.set(width, height);
+    }
+
+    /// Use one client's display for its frame only. Child graphics queries and
+    /// the cell size shared with workers stay on the foreground display.
+    pub(crate) fn set_render_display(&mut self, ready: bool, width: u16, height: u16) {
+        self.render_display = Some(RenderDisplay {
+            graphics_ready: ready,
+            cell_width_px: width,
+            cell_height_px: height,
+        });
+    }
+
+    pub(crate) fn clear_render_display(&mut self) {
+        self.render_display = None;
+    }
+
+    pub(crate) fn shown_graphics_ready(&self) -> bool {
+        self.render_display
+            .map(|display| display.graphics_ready)
+            .unwrap_or(self.host_graphics_ready)
+    }
+
+    pub(crate) fn shown_cell_pixels(&self) -> (u16, u16) {
+        self.render_display
+            .map(|display| (display.cell_width_px, display.cell_height_px))
+            .unwrap_or((self.cell_width_px, self.cell_height_px))
+    }
+
+    pub(crate) fn set_host_graphics_ready(&mut self, ready: bool) {
+        self.host_graphics_ready = ready;
+        self.refresh_host_draw();
+    }
+
+    pub(crate) fn refresh_host_draw(&self) {
+        self.kitty_pipeline.set(self.config.kitty_graphics);
+        self.host_draw.store(
+            self.host_graphics_ready && self.config.kitty_graphics,
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     fn painted_cell_aspect(&self) -> f32 {
@@ -5979,6 +6757,7 @@ impl App {
     pub fn fork_agent_pane(
         &mut self,
         pane: PaneId,
+        axis: Axis,
         focus: bool,
     ) -> Result<AgentForkResult, AgentForkError> {
         if !self.panes.contains_key(&pane) {
@@ -6022,7 +6801,7 @@ impl App {
             crate::agent::fork_command(&agent, &sid).ok_or(AgentForkError::UnsupportedAgent)?;
 
         let new_id = self
-            .spawn_and_attach_new_pane(wsi, ti, pane, Axis::Col, focus, |app| {
+            .spawn_and_attach_new_pane(wsi, ti, pane, axis, focus, |app| {
                 app.spawn_resume_pane(cwd, &fork)
             })
             .ok_or(AgentForkError::SpawnFailed)?;
@@ -6068,7 +6847,13 @@ impl App {
     /// TUI compatibility wrapper: the existing pane/mission actions fork and
     /// follow the new sibling, while unsupported panes remain a quiet no-op.
     pub fn fork_pane(&mut self, pane: PaneId) -> bool {
-        self.fork_agent_pane(pane, true).is_ok()
+        self.fork_pane_toward(pane, Axis::Col)
+    }
+
+    /// Fork beside (`Axis::Col`) or below (`Axis::Row`) the source pane and
+    /// follow the new sibling, as the pane menu and fork shortcuts do.
+    pub fn fork_pane_toward(&mut self, pane: PaneId, axis: Axis) -> bool {
+        self.fork_agent_pane(pane, axis, true).is_ok()
     }
 
     fn new_tab(&mut self) {
@@ -6302,12 +7087,7 @@ impl App {
     }
 
     fn remember_closed_workspace_path(&mut self, path: PathBuf) {
-        self.closed_workspace_paths
-            .retain(|closed| !crate::platform::same_path(closed, &path));
-        if self.closed_workspace_paths.len() >= MAX_CLOSED_WORKSPACE_PATHS {
-            self.closed_workspace_paths.remove(0);
-        }
-        self.closed_workspace_paths.push(path);
+        remember_closed_path(&mut self.closed_workspace_paths, path);
         self.session_dirty = true;
         self.persist_session_now = true;
     }
@@ -6561,6 +7341,29 @@ impl App {
             ));
         }
         let branch = linked_worktree_branch(repo, path)?;
+        let mut ids: HashSet<_> = self
+            .workspaces
+            .iter()
+            .filter(|ws| ownership.contains(&ws.cwd))
+            .flat_map(|ws| &ws.tabs)
+            .flat_map(|tab| tab.layout.leaves())
+            .collect();
+        ids.extend(
+            self.panes
+                .iter()
+                .filter(|(_, pane)| ownership.contains(&pane.cwd))
+                .map(|(&id, _)| id),
+        );
+        if !ids.is_empty() {
+            let identity = crate::platform::directory_identity(path)
+                .ok_or("worktree identity unavailable".to_string())?;
+            if !self.close_or_save(
+                ids.into_iter().collect(),
+                CloseAction::RemoveWorktree(path.to_path_buf(), identity),
+            ) {
+                return Err(WorktreeRemoveError::PersistFailed);
+            }
+        }
         if let Some(job) = crate::worktree::module_remove_job(
             &self.config.worktree,
             &self.modules,
@@ -6727,12 +7530,14 @@ impl App {
     /// Reconcile application ownership after Git or a provider has removed the
     /// checkout. Panes may be anchored elsewhere while their cwd is inside it.
     fn finish_explicit_worktree_remove(&mut self, ownership: WorktreeRemoveOwnership) {
-        while let Some(index) = self
+        let targets: Vec<_> = self
             .workspaces
             .iter()
-            .position(|workspace| ownership.contains(&workspace.cwd))
-        {
-            self.close_workspace(index);
+            .filter(|ws| ownership.contains(&ws.cwd))
+            .map(|ws| ws.id.clone())
+            .collect();
+        for id in targets {
+            self.close_workspace_when_saved(id, true, None);
         }
         let panes = self
             .panes
@@ -6741,7 +7546,7 @@ impl App {
             .map(|(pane, _)| *pane)
             .collect::<Vec<_>>();
         for pane in panes {
-            if self.panes.contains_key(&pane) {
+            if !self.resume_retirement_waiting(pane) && self.panes.contains_key(&pane) {
                 self.close_pane(pane);
             }
         }
@@ -6865,6 +7670,9 @@ impl App {
                         Ok(())
                     });
                     let changed = finish(app, result);
+                    // Success closed the held panes; failure keeps them, and
+                    // their hints may be saved again as after a Git failure.
+                    app.release_resume_removal_hold();
                     app.start_pending_automation_runs(crate::automation::unix_now());
                     changed
                 })
@@ -7244,7 +8052,9 @@ impl App {
             .iter()
             .copied()
             .filter(|it| has_move || *it != PaneMenuItem::MoveToTab)
-            .filter(|it| can_fork || *it != PaneMenuItem::ForkPane)
+            .filter(|it| {
+                can_fork || !matches!(it, PaneMenuItem::ForkPane | PaneMenuItem::ForkPaneDown)
+            })
             .filter(|it| can_transpose || *it != PaneMenuItem::Transpose)
             .filter(|it| has_url || *it != PaneMenuItem::OpenLink)
             .filter(|it| has_file || *it != PaneMenuItem::OpenFile)
@@ -7638,11 +8448,7 @@ impl App {
                         Err(error.to_string()),
                     );
                 } else {
-                    if let Some(index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
-                    {
-                        self.close_workspace(index);
-                    }
-                    let _ = start.send(());
+                    self.close_workspace_when_saved(workspace_id, true, Some(start));
                 }
             }
             Ok(None) => {
@@ -7681,11 +8487,7 @@ impl App {
                         Err(error.to_string()),
                     );
                 } else {
-                    if let Some(index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
-                    {
-                        self.close_workspace(index);
-                    }
-                    let _ = start.send(());
+                    self.close_workspace_when_saved(workspace_id, true, Some(start));
                 }
             }
             Err(error) => {
@@ -7879,6 +8681,9 @@ impl App {
     /// Keyboard navigation for the workspace context menu. Dividers are skipped;
     /// mouse-opened menus acquire a selection on the first navigation key.
     pub fn handle_ws_menu_key(&mut self, key: KeyEvent) {
+        // A stationary pointer over a different row must not undo keyboard
+        // navigation when the popup is drawn again.
+        self.hover = None;
         let Some(index) = self.ws_menu_target_index() else {
             self.ws_menu = None;
             return;
@@ -7994,7 +8799,7 @@ impl App {
         if self.active_is_git() || self.active_is_orch() || self.active_is_mission() {
             return;
         }
-        let move_targets = self.pane_move_targets();
+        let move_targets = self.pane_move_targets(pane);
         let can_fork = self.can_fork_pane(pane);
         let can_transpose = self
             .pane_location(pane)
@@ -8013,7 +8818,10 @@ impl App {
         self.pane_menu = Some(PaneMenu {
             pane,
             anchor: (col, row),
+            center_on_anchor: false,
             items: Vec::new(),
+            selected: None,
+            move_selected: None,
             module_actions: self.module_menu_actions("pane"),
             move_targets,
             move_open: false,
@@ -8051,9 +8859,10 @@ impl App {
 
     /// The tabs this pane could move into: every other real pane tab in the
     /// workspace (not the current one, not a dashboard), then a fresh tab, then
-    /// every other workspace. Empty only when there is nowhere useful to move: a
-    /// lone pane in a lone tab in the only workspace.
-    fn pane_move_targets(&self) -> Vec<(MoveTarget, String)> {
+    /// every other workspace, then beside / below the other panes. Empty only
+    /// when there is nowhere useful to move: a lone pane in a lone tab in the
+    /// only workspace.
+    fn pane_move_targets(&self, source: PaneId) -> Vec<(MoveTarget, String)> {
         let wsi = self.active_ws;
         let cur = self.workspaces[wsi].active_tab;
         let mut targets = Vec::new();
@@ -8084,7 +8893,52 @@ impl App {
                 targets.push((MoveTarget::Workspace(wi), format!("→ {}", ws.name)));
             }
         }
+        // Then beside / below every other pane in this workspace: panes in the
+        // current tab first (rearranging), then those in other pane tabs, which
+        // carry their tab label so equal names stay distinguishable.
+        let tabs = &self.workspaces[wsi].tabs;
+        let order = std::iter::once(cur).chain((0..tabs.len()).filter(|ti| *ti != cur));
+        for ti in order {
+            let Some(tab) = tabs.get(ti).filter(|tab| tab.is_renameable()) else {
+                continue;
+            };
+            for anchor in tab.layout.leaves() {
+                if anchor == source {
+                    continue;
+                }
+                let mut label = self.pane_move_label(anchor);
+                if ti != cur {
+                    let tab_label = tab.name.clone().unwrap_or_else(|| format!("#{}", ti + 1));
+                    label = format!("{label} · {tab_label}");
+                }
+                for (axis, template) in [
+                    (Axis::Col, self.catalog.menu_move_right_of),
+                    (Axis::Row, self.catalog.menu_move_below),
+                ] {
+                    targets.push((
+                        MoveTarget::NextTo { pane: anchor, axis },
+                        template.replace("{pane}", &label),
+                    ));
+                }
+            }
+        }
         targets
+    }
+
+    /// A short name for a pane in the move menu: its alias, else its agent,
+    /// else its numeric ID (the same ID `luvus pane` commands accept).
+    fn pane_move_label(&self, pane: PaneId) -> String {
+        let id = pane.0.to_string();
+        let name = self.agent_name_for(pane).map(str::to_string).or_else(|| {
+            self.is_agent_pane(pane)
+                .then(|| self.status.get(&pane).map(|st| st.agent.clone()))
+                .flatten()
+                .filter(|agent| !agent.is_empty())
+        });
+        match name {
+            Some(name) => format!("{name} ({id})"),
+            None => self.catalog.menu_pane_id.replace("{id}", &id),
+        }
     }
 
     /// Move `pane` into another tab in its current workspace, keeping its process
@@ -8112,6 +8966,8 @@ impl App {
         if !self.workspaces[wsi].tabs[src].is_renameable() {
             return Err(PaneMoveError::SourceNotPaneTab);
         }
+        // Tab of the anchor pane for `NextTo`, resolved before anything changes.
+        let mut anchor_tab = 0;
         match target {
             MoveTarget::Tab(ti) => {
                 let tabs = &self.workspaces[wsi].tabs;
@@ -8139,6 +8995,16 @@ impl App {
                 if wi == wsi {
                     return Err(PaneMoveError::NoChange);
                 }
+            }
+            MoveTarget::NextTo { pane: anchor, .. } => {
+                if anchor == pane {
+                    return Err(PaneMoveError::SamePane);
+                }
+                anchor_tab = self.workspaces[wsi]
+                    .tabs
+                    .iter()
+                    .position(|tab| tab.is_renameable() && tab.layout.contains(anchor))
+                    .ok_or(PaneMoveError::TargetPaneNotFound)?;
             }
         }
 
@@ -8193,6 +9059,21 @@ impl App {
                     .tabs
                     .push(Tab::panes(TileLayout::new(pane)));
                 self.workspaces[wi].tabs.len() - 1
+            }
+            MoveTarget::NextTo { pane: anchor, axis } => {
+                // The anchor stays in its tab, so only a different source tab can
+                // have emptied; removing it shifts later tabs down by one.
+                let mut ti = anchor_tab;
+                if emptied {
+                    self.workspaces[wsi].tabs.remove(src);
+                    if src < ti {
+                        ti -= 1;
+                    }
+                }
+                let layout = &mut self.workspaces[wsi].tabs[ti].layout;
+                layout.focus = anchor;
+                layout.split_focused(axis, pane);
+                ti
             }
         };
 
@@ -8433,7 +9314,10 @@ impl App {
             PaneMenuItem::SplitHorizontal => self.split(Axis::Row), // stacked
             PaneMenuItem::Transpose => {} // handled above without changing focus
             PaneMenuItem::ForkPane => {
-                self.fork_pane(pane);
+                self.fork_pane_toward(pane, Axis::Col);
+            }
+            PaneMenuItem::ForkPaneDown => {
+                self.fork_pane_toward(pane, Axis::Row);
             }
             PaneMenuItem::OpenLink | PaneMenuItem::OpenFile => {
                 if let Some(t) = link {
@@ -8454,10 +9338,199 @@ impl App {
         }
     }
 
-    /// Key handling while the pane context menu is open: `Esc` closes it.
+    /// Open the focused pane's context menu from the keyboard.
+    ///
+    /// The popup is centered on that pane when its screen rect is known, and
+    /// the first action starts selected so it can be run without a pointer.
+    pub fn open_focused_pane_menu(&mut self) {
+        let pane = self.layout().focus;
+        let anchor = self
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id == pane)
+            .map(|(_, rect)| {
+                (
+                    rect.x.saturating_add(rect.width / 2),
+                    rect.y.saturating_add(rect.height / 2),
+                )
+            })
+            .unwrap_or((1, 1));
+        self.open_pane_menu(pane, anchor.0, anchor.1);
+        if self.pane_menu.is_some() {
+            // The anchor is the pane center, not a cell the user pointed at.
+            // Drop the link lookup so a URL drawn there cannot become Open Link.
+            if let Some(menu) = self.pane_menu.as_mut() {
+                menu.link = None;
+                menu.center_on_anchor = true;
+            }
+            let first = self
+                .pane_menu_items()
+                .iter()
+                .position(|item| *item != PaneMenuItem::Divider);
+            if let Some(menu) = self.pane_menu.as_mut() {
+                menu.selected = first;
+            }
+        }
+    }
+
+    /// The Move to Tab row was drawn and then scrolled out of the popup.
+    fn move_to_tab_row_is_undrawn(&self) -> bool {
+        self.pane_menu.as_ref().is_some_and(|menu| {
+            menu.items
+                .iter()
+                .any(|(item, rect)| *item == PaneMenuItem::MoveToTab && rect.height == 0)
+        })
+    }
+
+    /// Keyboard navigation for the pane menu, matching the AGENTS and FILES menus.
     pub fn handle_pane_menu_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Esc {
-            self.pane_menu = None;
+        if self.pane_menu.is_none() {
+            return;
+        }
+        if self.pane_menu.as_ref().is_some_and(|menu| menu.move_open) {
+            // Keys are applied before the next draw, so this rect can still be
+            // the previous frame's empty row. A keyboard selection on Move to
+            // Tab keeps the submenu; the following frame reveals that parent.
+            // Only a pointer-owned menu drops destinations that are not drawn.
+            let keyboard_selection = self
+                .pane_menu
+                .as_ref()
+                .is_some_and(|menu| menu.selected.is_some());
+            if self.move_to_tab_row_is_undrawn() && !keyboard_selection {
+                if let Some(menu) = self.pane_menu.as_mut() {
+                    menu.move_open = false;
+                    menu.move_selected = None;
+                }
+            } else {
+                self.handle_pane_move_menu_key(key);
+                return;
+            }
+        }
+        let items = self.pane_menu_items();
+        let selectable: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| (*item != PaneMenuItem::Divider).then_some(index))
+            .collect();
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.pane_menu = None,
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                if selectable.is_empty() {
+                    return;
+                }
+                let current = self
+                    .pane_menu
+                    .as_ref()
+                    .and_then(|menu| menu.selected)
+                    .and_then(|selected| selectable.iter().position(|index| *index == selected));
+                let next = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
+                    current
+                        .map(|position| position.checked_sub(1).unwrap_or(selectable.len() - 1))
+                        .unwrap_or(selectable.len() - 1)
+                } else {
+                    current.map_or(0, |position| (position + 1) % selectable.len())
+                };
+                if let Some(menu) = self.pane_menu.as_mut() {
+                    menu.selected = Some(selectable[next]);
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                let item = self.pane_menu.as_ref().and_then(|menu| {
+                    if let Some(index) = menu.selected {
+                        items.get(index).copied()
+                    } else if key.code == KeyCode::Enter {
+                        let (col, row) = self.hover?;
+                        menu.items
+                            .iter()
+                            .find(|(item, rect)| {
+                                *item != PaneMenuItem::Divider
+                                    && col >= rect.x
+                                    && col < rect.right()
+                                    && row >= rect.y
+                                    && row < rect.bottom()
+                            })
+                            .map(|(item, _)| *item)
+                    } else {
+                        None
+                    }
+                });
+                if item == Some(PaneMenuItem::MoveToTab) {
+                    if let Some(menu) = self.pane_menu.as_mut() {
+                        menu.move_open = true;
+                        menu.move_selected = Some(0);
+                    }
+                } else if key.code == KeyCode::Enter {
+                    if let Some(item) = item {
+                        self.pane_menu_action(item);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_pane_move_menu_key(&mut self, key: KeyEvent) {
+        let len = self
+            .pane_menu
+            .as_ref()
+            .map(|menu| menu.move_targets.len())
+            .unwrap_or(0);
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.pane_menu = None,
+            KeyCode::Left | KeyCode::Char('h') => {
+                // Select the parent row. A mouse-opened menu has no selection,
+                // and the pointer may still be over Move to Tab; without a
+                // selection the next frame treats that hover as a request to
+                // open the destinations again.
+                let parent = self
+                    .pane_menu_items()
+                    .iter()
+                    .position(|item| *item == PaneMenuItem::MoveToTab);
+                if let Some(menu) = self.pane_menu.as_mut() {
+                    menu.move_open = false;
+                    menu.move_selected = None;
+                    menu.selected = parent;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+                let current = self.pane_menu.as_ref().and_then(|menu| menu.move_selected);
+                let next = if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) {
+                    current
+                        .map(|index| index.checked_sub(1).unwrap_or(len - 1))
+                        .unwrap_or(len - 1)
+                } else {
+                    current.map_or(0, |index| (index + 1) % len)
+                };
+                if let Some(menu) = self.pane_menu.as_mut() {
+                    menu.move_selected = Some(next);
+                }
+            }
+            KeyCode::Enter => {
+                let choice = self.pane_menu.as_ref().and_then(|menu| {
+                    if let Some(index) = menu.move_selected {
+                        menu.move_targets.get(index).map(|(target, _)| *target)
+                    } else {
+                        let (col, row) = self.hover?;
+                        menu.tab_rects
+                            .iter()
+                            .find(|(_, rect)| {
+                                col >= rect.x
+                                    && col < rect.right()
+                                    && row >= rect.y
+                                    && row < rect.bottom()
+                            })
+                            .map(|(target, _)| *target)
+                    }
+                });
+                if let Some(target) = choice {
+                    let pane = self.pane_menu.as_ref().map(|menu| menu.pane);
+                    self.pane_menu = None;
+                    if let Some(pane) = pane {
+                        let _ = self.move_pane_to_tab(pane, target);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -9217,6 +10290,19 @@ impl App {
                 if let Some(store) = pane.take_pending_program_status() {
                     st.sync_program_status(store, &self.manifests);
                 }
+                // Reports made during the observation window survive this
+                // boundary, and their output may already have been consumed
+                // by the pending demand. This shell-only scan is their first
+                // observation, so arm one more throttled scan for them.
+                if st
+                    .program_status
+                    .as_ref()
+                    .is_some_and(|store| store.has_current_reports())
+                {
+                    st.program_status_exit_boundary = Some(pane.program_status_revision());
+                    self.proc_scan_requested = true;
+                    self.proc_scan_failure_retries = dispatch::PROC_SCAN_FAILURE_RETRIES;
+                }
                 self.detection_dirty.insert(*id);
                 continue;
             };
@@ -9250,6 +10336,9 @@ impl App {
             st.agent_absent_scans = 0;
             st.agent = self.manifests.agent_in_processes(cmds).unwrap_or(base);
             if let Some(pane) = self.panes.get(id) {
+                if !self.manifests.is_agent(&st.agent) && st.agent_report.is_none() {
+                    pane.note_published_title(&None);
+                }
                 pane.program_status_process_exited_through(
                     st.program_status_exit_boundary.take().unwrap_or(0),
                 );
@@ -9368,6 +10457,14 @@ impl App {
         self.session_titles.extend(seen);
     }
 
+    /// What a history row calls its session: a module's title, else the title the
+    /// agent itself showed while it was live (this fork remembers it by session
+    /// id, so a closed session keeps a name).
+    pub(crate) fn resumable_title(&self, s: &crate::agent::SessionInfo) -> Option<&str> {
+        self.agent_row_title_for_session(&s.agent, &s.session_id)
+            .or_else(|| self.session_titles.get(&s.session_id).map(String::as_str))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_agent_row_title_for_session(
         &mut self,
@@ -9386,20 +10483,53 @@ impl App {
     }
 
     pub(crate) fn clear_agent_row_titles_for_owner(&mut self, owner: &str) -> bool {
-        let pane_count = self.agent_title_panes.len();
-        self.agent_title_panes
-            .retain(|_, title| title.owner.as_deref() != Some(owner));
-        let session_count = agent_session_title_count(&self.agent_title_sessions);
-        self.agent_title_sessions.retain(|_, sessions| {
-            sessions.retain(|_, title| title.owner.as_deref() != Some(owner));
+        let mut changes = AgentTitleChanges::default();
+        self.agent_title_panes.retain(|&id, title| {
+            let remove = title.owner.as_deref() == Some(owner);
+            if remove {
+                changes.panes.insert(id);
+            }
+            !remove
+        });
+        self.agent_title_sessions.retain(|agent, sessions| {
+            sessions.retain(|session_id, title| {
+                let remove = title.owner.as_deref() == Some(owner);
+                if remove {
+                    changes.session(agent, session_id);
+                }
+                !remove
+            });
             !sessions.is_empty()
         });
-        let changed = pane_count != self.agent_title_panes.len()
-            || session_count != agent_session_title_count(&self.agent_title_sessions);
-        if changed {
-            crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        self.publish_agent_row_title_changes(changes)
+    }
+
+    /// Module events ask clients to refresh the snapshot. Only update caches
+    /// for affected panes, or an unrelated edit can swallow a pending OSC event.
+    fn publish_agent_row_title_changes(&self, mut changes: AgentTitleChanges) -> bool {
+        if changes.panes.is_empty() && changes.sessions.is_empty() {
+            return false;
         }
-        changed
+        if !changes.sessions.is_empty() {
+            for (&id, status) in &self.status {
+                let Some(session) = &status.agent_session else {
+                    continue;
+                };
+                if crate::agent::canonical_builtin(&session.agent)
+                    .and_then(|agent| changes.sessions.get(agent))
+                    .is_some_and(|ids| ids.contains(&session.session_id))
+                {
+                    changes.panes.insert(id);
+                }
+            }
+        }
+        for id in changes.panes {
+            if let Some(pane) = self.panes.get(&id) {
+                pane.note_published_title(&self.agent_session_title(id));
+            }
+        }
+        crate::ipc::api::publish_event(&self.events, "agent.title_changed", json!({}));
+        true
     }
 
     pub(crate) fn agent_row_title_for_session(
@@ -9638,11 +10768,16 @@ impl App {
 
     fn cycle_workspace(&mut self, delta: isize) {
         let n = self.workspaces.len() as isize;
-        if n > 0 {
-            let workspace = (((self.active_ws as isize + delta) % n + n) % n) as usize;
-            let tab = self.workspaces[workspace].active_tab;
-            let pane = self.workspaces[workspace].tabs[tab].layout.focus;
-            self.focus_pane_global(pane);
+        let mut workspace = self.active_ws as isize;
+        // Skip workspaces without tabs: they have no pane to focus.
+        for _ in 0..n {
+            workspace = ((workspace + delta) % n + n) % n;
+            let ws = &self.workspaces[workspace as usize];
+            if let Some(tab) = ws.tabs.get(ws.active_tab) {
+                let pane = tab.layout.focus;
+                self.focus_pane_global(pane);
+                return;
+            }
         }
     }
 
@@ -10089,8 +11224,9 @@ impl App {
         if let Some(pane) = self.panes.get(&id) {
             pane.program_status_process_exited();
         }
+        // Natural exit is irreversible. Keep the exit cause even if the writer is busy.
         self.finalizing_pty_exit = Some(id);
-        self.close_pane(id);
+        self.commit_close_pane(id);
         self.finalizing_pty_exit = None;
     }
 
@@ -10132,6 +11268,9 @@ impl App {
         self.backend_labels.remove(&id);
         self.backend_non_restorable.remove(&id);
         self.automation_worker_panes.remove(&id);
+        self.resume_jobs.remove(&id);
+        self.resume_watches.remove(&id);
+        self.pending_native_resume.remove(&id);
         self.backend_published_revisions.remove(&id);
         self.agent_title_panes.remove(&id);
         self.cancel_backend_revision_waits(id);
@@ -10178,6 +11317,13 @@ impl App {
         if self.copy_mode.is_some_and(|copy| copy.pane == id) {
             self.copy_mode = None; // the pane is gone; there is no viewport to restore
         }
+        if self
+            .diff_agent_picker
+            .as_ref()
+            .is_some_and(|picker| picker.view == id)
+        {
+            self.diff_agent_picker = None; // the picker cannot outlive its DIFF view
+        }
         crate::logging::event(
             crate::logging::EventKind::PaneClose,
             &[crate::logging::Field::PaneId(u64::from(id.0))],
@@ -10208,7 +11354,16 @@ impl App {
         self.orch_unbind_pane(id.0);
     }
 
-    fn close_pane(&mut self, id: PaneId) {
+    fn pane_holds_resume_hint(&self, id: PaneId) -> bool {
+        self.panes.get(&id).is_some_and(|pane| {
+            pane.resume()
+                .lock()
+                .ok()
+                .is_some_and(|resume| resume.command().is_some())
+        })
+    }
+
+    fn commit_close_pane(&mut self, id: PaneId) {
         self.focus_history_back.retain(|pane| *pane != id);
         self.focus_history_forward.retain(|pane| *pane != id);
         crate::orch::worker::discard(id);
@@ -10247,9 +11402,13 @@ impl App {
             "active-agent automation target pane closed",
             crate::automation::unix_now(),
         );
+        let resume_scrub = self.pane_holds_resume_hint(id);
         self.drop_leaf_runtime(id);
         self.release_leaf_ownership(id);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if let Some((workspace, tab)) = owner {
             let tab_is_empty = self.workspaces[workspace].tabs[tab].layout.remove(id);
             if tab_is_empty {
@@ -10367,8 +11526,52 @@ impl App {
     }
 
     fn close_workspace_with_suppression(&mut self, index: usize, suppress_reopen: bool) {
-        if index >= self.workspaces.len() {
+        let Some(ws) = self.workspaces.get(index) else {
             return;
+        };
+        self.close_workspace_when_saved(ws.id.clone(), suppress_reopen, None);
+    }
+
+    fn close_workspace_when_saved(
+        &mut self,
+        id: String,
+        suppress_reopen: bool,
+        start: Option<Sender<()>>,
+    ) {
+        let Some(ws) = self.workspaces.iter().find(|ws| ws.id == id) else {
+            return;
+        };
+        let panes = ws.tabs.iter().flat_map(|tab| tab.layout.leaves()).collect();
+        self.close_or_save(
+            panes,
+            CloseAction::Workspace {
+                id,
+                suppress_reopen,
+                start,
+            },
+        );
+    }
+
+    fn commit_close_workspace(
+        &mut self,
+        workspace_id: &str,
+        suppress_reopen: bool,
+        ids: &[PaneId],
+    ) {
+        let Some(index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == workspace_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        let leaves: Vec<_> = self.workspaces[index]
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.layout.leaves())
+            .collect();
+        if !same_leaves(ids, &leaves) {
+            return self.close_original_panes(ids);
         }
         let closed_workspace_id = self.workspaces[index].id.clone();
         let closed_root = self.workspaces[index].cwd.clone();
@@ -10382,18 +11585,17 @@ impl App {
                 "workspace closed while DIFF was refreshing",
             );
         }
-        let ids: Vec<PaneId> = self.workspaces[index]
-            .tabs
-            .iter()
-            .flat_map(|t| t.layout.leaves())
-            .collect();
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
         for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
         }
         self.clear_workspace_transients(&closed_workspace_id);
         let closed = self.workspaces.remove(index);
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         if suppress_reopen {
             if closed.pinned {
                 self.keep_pinned_closed(closed.name, closed_root.clone());
@@ -10440,28 +11642,62 @@ impl App {
 
     /// Close a tab and all its panes (the "X" button / prefix+X).
     fn close_tab(&mut self, index: usize) {
-        let workspace_index = self.active_ws;
-        let ids: Vec<PaneId> = {
-            let ws = &self.workspaces[self.active_ws];
-            if index >= ws.tabs.len() {
-                return;
-            }
-            ws.tabs[index].layout.leaves()
+        let ws = &self.workspaces[self.active_ws];
+        let Some(tab) = ws.tabs.get(index) else {
+            return;
         };
-        for id in ids {
-            self.drop_leaf_runtime(id);
-            self.release_leaf_ownership(id);
+        self.close_or_save(
+            tab.layout.leaves(),
+            CloseAction::Tab(ws.id.clone(), tab.id.clone()),
+        );
+    }
+
+    // A split or move can change the topology while the snapshot is being
+    // written. Never remove a new leaf or lose a moved original one.
+    fn close_original_panes(&mut self, ids: &[PaneId]) {
+        for &id in ids {
+            if self.pane_location(id).is_some() {
+                self.commit_close_pane(id);
+            }
         }
-        let ws = &mut self.workspaces[self.active_ws];
+    }
+
+    fn commit_close_tab(&mut self, workspace_id: &str, tab_id: &str, ids: &[PaneId]) {
+        let Some(workspace_index) = self.workspaces.iter().position(|ws| ws.id == workspace_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        let Some(index) = self.workspaces[workspace_index]
+            .tabs
+            .iter()
+            .position(|tab| tab.id == tab_id)
+        else {
+            return self.close_original_panes(ids);
+        };
+        if !same_leaves(
+            ids,
+            &self.workspaces[workspace_index].tabs[index].layout.leaves(),
+        ) {
+            return self.close_original_panes(ids);
+        }
+        let resume_scrub = ids.iter().any(|id| self.pane_holds_resume_hint(*id));
+        for id in ids {
+            self.drop_leaf_runtime(*id);
+            self.release_leaf_ownership(*id);
+        }
+        let ws = &mut self.workspaces[workspace_index];
         ws.tabs.remove(index);
         if ws.tabs.is_empty() {
-            self.close_active_ws();
+            self.commit_close_workspace(&self.workspaces[workspace_index].id.clone(), true, &[]);
         } else if ws.active_tab >= ws.tabs.len() {
             ws.active_tab = ws.tabs.len() - 1;
         } else if ws.active_tab > index {
             ws.active_tab -= 1;
         }
         self.session_dirty = true;
+        if resume_scrub {
+            self.persist_session_now = true;
+        }
         self.emit_event(
             "tab.closed",
             serde_json::json!({"tab": (index + 1).to_string()}),
@@ -10474,6 +11710,11 @@ impl App {
             ],
         );
     }
+}
+
+fn same_leaves(original: &[PaneId], live: &[PaneId]) -> bool {
+    let original: HashSet<_> = original.iter().collect();
+    original.len() == live.len() && live.iter().all(|id| original.contains(id))
 }
 
 /// Reject a checkout that replaced the directory shown when deletion was armed.
@@ -10723,6 +11964,80 @@ mod tests {
     use std::sync::mpsc;
 
     use crate::persist::TEST_ENV_LOCK as ENV_GUARD;
+
+    fn host_report(bg: [u8; 3]) -> crate::terminal::theme_probe::TerminalColors {
+        crate::terminal::theme_probe::TerminalColors {
+            fg: [0xee, 0xee, 0xee],
+            bg,
+            palette: [[0; 3]; 16],
+            palette_mask: 1,
+        }
+    }
+
+    #[test]
+    fn clearing_host_colors_drops_the_probed_pane_background() {
+        let _env = crate::persist::test_env("theme-clear-probe");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("terminal");
+        let dark = host_report([0x11, 0x22, 0x33]);
+        assert!(app.apply_terminal_colors(&dark));
+        assert!(app.probed_appearance.is_some());
+        app.clear_host_terminal_colors();
+        assert!(app.host_terminal_colors.is_none());
+        assert!(
+            app.probed_appearance.is_none(),
+            "clearing host colors must drop the probed background too"
+        );
+        assert_ne!(app.pane_appearance.background, dark.bg);
+        assert_eq!(
+            app.pane_appearance.background,
+            crate::terminal::appearance::DEFAULT_BG
+        );
+        assert!(app.pane_appearance.host.is_none());
+        assert_eq!(app.config.theme, "terminal");
+    }
+
+    #[test]
+    fn clearing_host_colors_restores_a_registered_manual_theme() {
+        let _env = crate::persist::test_env("theme-clear-registered");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        let dark = host_report([0x11, 0x22, 0x33]);
+        assert!(app.apply_terminal_colors(&dark));
+        app.clear_host_terminal_colors();
+        let noir = app.theme_registry.theme("noir").unwrap();
+        assert_eq!(app.config.theme, "noir");
+        assert_eq!(app.theme, noir);
+        assert!(app.probed_appearance.is_none());
+        assert_ne!(app.pane_appearance.background, dark.bg);
+        assert!(app.pane_appearance.host.is_none());
+    }
+
+    #[test]
+    fn clearing_host_colors_uses_the_default_when_the_saved_theme_is_gone() {
+        let _env = crate::persist::test_env("theme-clear-missing");
+        let (tx, _rx) = mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        app.downsample = false;
+        app.apply_theme("noir");
+        let dark = host_report([0x11, 0x22, 0x33]);
+        assert!(app.apply_terminal_colors(&dark));
+        app.config.theme = "missing-theme".into();
+        app.clear_host_terminal_colors();
+        let fallback = app.theme_registry.theme_or_default("missing-theme");
+        assert_eq!(app.config.theme, "missing-theme");
+        assert_eq!(app.theme, fallback);
+        assert!(app.probed_appearance.is_none());
+        assert_eq!(
+            app.pane_appearance,
+            child_appearance(&app.theme_registry, "missing-theme", &fallback, None)
+        );
+        assert_ne!(app.pane_appearance.background, dark.bg);
+    }
 
     #[test]
     fn worktree_create_pending_is_carried_in_the_error_message() {
@@ -12141,8 +13456,138 @@ mod tests {
             .unwrap()
             .advance(b"\x1b]7501;state=working:id=next\x07");
         app.handle_event(AppEvent::PtyData(pane));
+        app.proc_scan_requested = false;
         app.apply_proc_scan(shell_only());
         assert_eq!(ids(&app), ["build", "next"]);
+        // That report's output was absorbed by the pending demand. The scan
+        // that kept it is its first shell-only observation, so it must arm
+        // the next scan itself, which then removes the orphaned report.
+        assert!(app.proc_scan_requested);
+        app.apply_proc_scan(shell_only());
+        assert_eq!(ids(&app), ["build"]);
+        // With only retained results left, scanning stops.
+        app.proc_scan_requested = false;
+        app.apply_proc_scan(shell_only());
+        assert!(!app.proc_scan_requested);
+    }
+
+    #[test]
+    fn osc7501_detached_output_requests_the_scan_that_clears_stale_reports() {
+        use crate::terminal::appearance::PaneAppearance;
+        use crate::terminal::vt::{create_engine, VtEngineKind};
+        let _env = crate::persist::test_env("osc7501-detached-scan");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(80, 24, tx).unwrap();
+        let pane = app.layout().focus;
+        let root = app.panes[&pane]
+            .child_pid
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = create_engine(
+            VtEngineKind::Alacritty,
+            80,
+            24,
+            tx,
+            4 * 1024 * 1024,
+            PaneAppearance::default(),
+        );
+        app.panes
+            .get_mut(&pane)
+            .unwrap()
+            .replace_engine_for_test(engine.clone());
+        app.runtime_clients_attached = false;
+        app.proc_scan_requested = false;
+
+        // Ordinary output from a pane without reports adds no detached scan.
+        engine.lock().unwrap().advance(b"plain output\r\n");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
+
+        // An interrupted reporter never clears; the prompt that follows its
+        // exit must still demand a scan while no client is attached.
+        engine
+            .lock()
+            .unwrap()
+            .advance(b"\x1b]7501;state=blocked:app=deployer\x07");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+
+        // That scan can still see the reporter, which then exits and the shell
+        // prints its prompt while the PtyData wake is armed. Those bytes send
+        // no new PtyData, so both re-arm boundaries must request the scan.
+        let reporter_alive = || {
+            Some(HashMap::from([(
+                root,
+                vec!["-zsh".to_string(), "deployer".to_string()],
+            )]))
+        };
+        app.apply_proc_scan(reporter_alive());
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.panes[&pane].mark_data_pending_for_test();
+        app.rearm_pty_notify_by_visibility();
+        assert!(app.proc_scan_requested);
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.panes[&pane].mark_data_pending_for_test();
+        assert!(app.rearm_pty_notify());
+        assert!(app.proc_scan_requested);
+        // A re-arm with no new output requests nothing.
+        app.proc_scan_requested = false;
+        assert!(!app.rearm_pty_notify());
+        assert!(!app.proc_scan_requested);
+
+        // The last client can detach in the same pass as this output, before
+        // the tick refreshes the attachment flag; the demand must not depend
+        // on that flag.
+        app.proc_scan_requested = false;
+        app.runtime_clients_attached = true;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+        app.runtime_clients_attached = false;
+
+        // A status-only wake demands the scan too.
+        app.proc_scan_requested = false;
+        app.handle_event(AppEvent::ProgramStatusChanged(pane));
+        assert!(app.proc_scan_requested);
+
+        // A new demand gets the bounded retry for a failed snapshot...
+        app.proc_scan_requested = false;
+        app.proc_scan_failure_retries = 0;
+        app.handle_event(AppEvent::PtyData(pane));
+        assert_eq!(
+            app.proc_scan_failure_retries,
+            dispatch::PROC_SCAN_FAILURE_RETRIES
+        );
+        app.proc_scan_requested = false;
+        app.proc_scan_demand_inflight = true;
+        app.apply_proc_scan(None);
+        assert!(app.proc_scan_requested, "failed snapshot retries once");
+        app.proc_scan_requested = false;
+        app.proc_scan_demand_inflight = true;
+        app.apply_proc_scan(None);
+        assert!(!app.proc_scan_requested, "the retry budget is bounded");
+        // ...but output during an in-flight scan does not refill its budget.
+        app.proc_scan_inflight = true;
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(app.proc_scan_requested);
+        assert_eq!(app.proc_scan_failure_retries, 0);
+        app.proc_scan_inflight = false;
+
+        let shell_only = || Some(HashMap::from([(root, vec!["-zsh".to_string()])]));
+        app.apply_proc_scan(shell_only());
+        app.apply_proc_scan(shell_only());
+        assert!(app.status[&pane]
+            .program_status
+            .as_ref()
+            .is_none_or(|store| store.is_empty()));
+
+        // Once the stale reports are gone, detached output stops scanning.
+        app.proc_scan_requested = false;
+        engine.lock().unwrap().advance(b"$ ");
+        app.handle_event(AppEvent::PtyData(pane));
+        assert!(!app.proc_scan_requested);
     }
 
     #[test]
@@ -13642,7 +15087,7 @@ mod tests {
     /// Build a repo with one commit and a **sibling-path** worktree — the layout
     /// the old "Open Worktree" folder picker (which only browsed
     /// `~/.luvus/worktrees/`) never showed. Returns `(base, repo, worktree)`.
-    fn repo_with_sibling_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    pub(super) fn repo_with_sibling_worktree(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
         let base = std::env::temp_dir().join(format!("luvus-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let repo = base.join("repo");
@@ -15920,7 +17365,11 @@ fi
         // dirty persistence. A detach may now leave this pane alive as a shell;
         // a later server restart must not relaunch the exited agent.
         app.session_dirty = false;
-        assert!(!app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))));
+        assert!(
+            !app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            )))
+        );
         assert!(app.status.get(&id).unwrap().agent_session.is_some());
         assert!(
             app.proc_scan_requested,
@@ -15928,7 +17377,9 @@ fi
         );
         app.proc_scan_requested = false;
         assert!(
-            app.handle_event(AppEvent::ProcScanned(scan(&[&shell]))),
+            app.handle_event(AppEvent::ProcScanned(crate::event::ProcScan::commands(
+                scan(&[&shell])
+            ))),
             "the confirmed exit dirties the sidebar through the event path"
         );
         let st = app.status.get(&id).unwrap();
@@ -16069,6 +17520,8 @@ fi
             });
         }
         app.workspaces[0].name = "first".into();
+        // This checkout may itself be a linked worktree, which would group it.
+        app.workspaces[0].worktree = None;
         let shown = |app: &App| -> Vec<String> {
             app.workspace_display_order()
                 .iter()
@@ -16253,6 +17706,7 @@ fi
         // it with Enter, then move down and run Copy Branch.
         app.open_ws_menu(0, 6, 6);
         app.pending_clipboard = None;
+        app.hover = Some((parent.x, parent.y - 1));
         while app.ws_menu.as_ref().and_then(|menu| menu.selected)
             != Some(
                 app.ws_menu_items(0)
@@ -16264,6 +17718,7 @@ fi
             app.handle_ws_menu_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         }
         app.handle_ws_menu_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        term.draw(|f| crate::ui::render(f, &mut app)).unwrap();
         assert!(
             app.ws_menu.as_ref().unwrap().quick_open,
             "Enter opened the submenu"
@@ -16598,11 +18053,13 @@ fi
 
         let (agent, sid) = ps.agent_session.clone().unwrap();
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow' '--permission-mode' 'auto'\r")
         );
         assert_eq!(
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false).as_deref(),
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), false, "sh")
+                .as_deref(),
             Some("devin --resume 'quiet-meadow'\r")
         );
     }
@@ -16671,7 +18128,7 @@ fi
                 .map(|(_, ps)| ps)
                 .unwrap();
             let (agent, sid) = ps.agent_session.clone().unwrap();
-            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true).unwrap()
+            crate::agent::resume_for(&agent, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap()
         };
         let (ca, cb) = (cmd(a), cmd(b));
         assert!(ca.contains("'--model' 'opus'"), "{ca}");
@@ -16728,7 +18185,8 @@ fi
 
         // And the command that would actually run carries no stray options.
         let (a, sid) = ps.agent_session.clone().unwrap();
-        let cmd = crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true).unwrap();
+        let cmd =
+            crate::agent::resume_for(&a, &sid, ps.agent_launch.as_deref(), true, "sh").unwrap();
         assert!(!cmd.contains("opus"), "{cmd}");
         assert_eq!(cmd, crate::agent::resume_command(&a, &sid).unwrap());
     }
@@ -18095,6 +19553,100 @@ fi
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Selecting a workspace without tabs used to make the next frame index an
+    /// empty tab list and panic. Clicks, cycling and the API now skip it.
+    #[test]
+    fn workspace_without_tabs_cannot_be_selected() {
+        let _env = crate::persist::test_env("workspace-without-tabs");
+        use crate::event::AppEvent;
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        assert!(app.create_workspace_at(std::env::temp_dir()));
+        app.workspaces.push(Workspace {
+            id: crate::ids::public_id("workspace"),
+            name: "empty".into(),
+            cwd: std::env::current_dir().unwrap().join("src"),
+            branch: None,
+            git_ahead_behind: None,
+            pinned: false,
+            worktree: None,
+            tabs: vec![],
+            active_tab: 0,
+        });
+        let empty = app.workspaces.len() - 1;
+        app.active_ws = 0;
+
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+        let row = app
+            .ws_rects
+            .iter()
+            .find(|(index, _)| *index == empty)
+            .map(|(_, rect)| *rect)
+            .expect("the empty workspace row is visible");
+        app.sidebar_focus = Some(SidebarListFocus::Workspaces);
+        app.handle_event(AppEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: row.x + 1,
+            row: row.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(app.active_ws, 0, "clicking the empty row keeps focus");
+        assert_eq!(
+            app.sidebar_focus,
+            Some(SidebarListFocus::Workspaces),
+            "the ignored click leaves keyboard focus in the sidebar"
+        );
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+
+        app.active_ws = 1;
+        app.cycle_workspace(1);
+        assert_eq!(app.active_ws, 0, "next workspace skips the empty one");
+        app.cycle_workspace(-1);
+        assert_eq!(app.active_ws, 1, "previous workspace skips the empty one");
+
+        let id = app.workspaces[empty].id.clone();
+        let err = app
+            .dispatch("workspace.focus", &serde_json::json!({"workspace_id": id}))
+            .unwrap_err();
+        assert_eq!(
+            err.0, "invalid_request",
+            "workspace.focus reports the empty one"
+        );
+        assert_eq!(app.active_ws, 1, "workspace.focus leaves focus unchanged");
+
+        let cwd = app.workspaces[empty].cwd.clone();
+        let err = app
+            .dispatch("workspace.open", &serde_json::json!({"path": cwd}))
+            .unwrap_err();
+        assert_eq!(
+            err.0, "invalid_request",
+            "workspace.open reports the empty one"
+        );
+        assert_eq!(app.active_ws, 1, "workspace.open leaves focus unchanged");
+        // The automatic attach-open does not focus, so it still succeeds.
+        let reply = app
+            .dispatch(
+                "workspace.open",
+                &serde_json::json!({"path": cwd, "focus": false}),
+            )
+            .unwrap();
+        assert_eq!(reply["workspace"], "1");
+        assert_eq!(
+            app.workspaces.iter().filter(|ws| ws.cwd == cwd).count(),
+            1,
+            "no duplicate workspace"
+        );
+        term.draw(|frame| crate::ui::render(frame, &mut app))
+            .unwrap();
+    }
+
     /// The reported bug: a relocated WORKSPACES dock's rows opened files instead
     /// of switching workspace. Root cause — the FILES dock's hit geometry
     /// (`file_tree_rects`/`files_area`) was the one dock geometry *not* zeroed at
@@ -18928,7 +20480,7 @@ fi
         app.run_cmd(crate::app::keys::Cmd::NewTab);
         app.workspaces[0].active_tab = 0;
 
-        let targets = app.pane_move_targets();
+        let targets = app.pane_move_targets(p);
         assert!(
             targets.iter().any(|(t, _)| *t == MoveTarget::Workspace(1)),
             "the other workspace is a move target"
@@ -19006,7 +20558,7 @@ fi
         app.workspaces[0].active_tab = 0; // back to the pane we'll move
 
         // The submenu offers tab #1 as a target.
-        let targets = app.pane_move_targets();
+        let targets = app.pane_move_targets(p);
         assert!(
             targets.iter().any(|(t, _)| *t == MoveTarget::Tab(1)),
             "tab 1 is a move target"
@@ -19104,7 +20656,7 @@ fi
         app.open_mission_control(0);
         app.workspaces[0].active_tab = 0;
         assert!(
-            !app.pane_move_targets()
+            !app.pane_move_targets(pane)
                 .iter()
                 .any(|(target, _)| *target == MoveTarget::Tab(1)),
             "dashboard tabs are not offered as pane destinations"
@@ -20198,6 +21750,186 @@ fi
         assert_eq!(app.workspaces.len(), 1);
         assert_eq!(app.ws().tabs.len(), 1);
         assert!(app.resumable.is_empty());
+    }
+
+    #[test]
+    fn fork_down_stacks_the_fork_below_and_the_menu_offers_both_directions() {
+        let _env = crate::persist::test_env("fork-pane-down");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let src = app.layout().focus;
+        {
+            let st = app.status.get_mut(&src).unwrap();
+            st.agent = "claude".into();
+            st.agent_session = Some(AgentSession {
+                agent: "claude".into(),
+                session_id: "sess-down".into(),
+            });
+        }
+        app.open_pane_menu(src, 1, 1);
+        let items = app.pane_menu_items();
+        assert!(
+            items.contains(&PaneMenuItem::ForkPane),
+            "Fork Right is offered"
+        );
+        assert!(
+            items.contains(&PaneMenuItem::ForkPaneDown),
+            "Fork Down is offered"
+        );
+        app.pane_menu_action(PaneMenuItem::ForkPaneDown);
+
+        let fork = app.layout().focus;
+        assert_ne!(fork, src, "the fork is focused");
+        let area = Rect::new(0, 0, 120, 40);
+        let rs = app.layout().pane_rect(area, src).unwrap();
+        let rf = app.layout().pane_rect(area, fork).unwrap();
+        assert_eq!(
+            (rf.x, rf.width),
+            (rs.x, rs.width),
+            "the fork shares the column"
+        );
+        assert!(rf.y > rs.y, "the fork sits below its source");
+
+        // The shortcut forks the focused pane downward too.
+        app.layout_mut().focus = src;
+        app.run_cmd(crate::app::keys::Cmd::ForkSessionDown);
+        assert_eq!(app.layout().len(), 3, "Ctrl+Space F forks again");
+
+        // A plain shell offers neither fork row.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut plain = App::new(80, 24, tx).unwrap();
+        let pane = plain.layout().focus;
+        plain.open_pane_menu(pane, 1, 1);
+        let items = plain.pane_menu_items();
+        assert!(!items.contains(&PaneMenuItem::ForkPane));
+        assert!(!items.contains(&PaneMenuItem::ForkPaneDown));
+    }
+
+    #[test]
+    fn move_menu_offers_beside_and_below_every_other_pane_in_the_workspace() {
+        let _env = crate::persist::test_env("pane-move-next-to-menu");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let a = app.layout().focus;
+        app.split(Axis::Col);
+        let b = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let c = app.layout().focus;
+        app.workspaces[0].active_tab = 0;
+
+        let targets = app.pane_move_targets(a);
+        let label = |target: MoveTarget| {
+            targets
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, label)| label.clone())
+        };
+        let below_b = label(MoveTarget::NextTo {
+            pane: b,
+            axis: Axis::Row,
+        })
+        .expect("below b");
+        assert!(below_b.starts_with("Below "), "{below_b}");
+        assert!(below_b.contains(&b.0.to_string()), "{below_b}");
+        assert!(label(MoveTarget::NextTo {
+            pane: b,
+            axis: Axis::Col
+        })
+        .is_some());
+        let beside_c = label(MoveTarget::NextTo {
+            pane: c,
+            axis: Axis::Col,
+        })
+        .expect("beside c");
+        assert!(
+            beside_c.ends_with(" · #2"),
+            "another tab's pane names its tab: {beside_c}"
+        );
+        assert!(
+            label(MoveTarget::NextTo {
+                pane: a,
+                axis: Axis::Col
+            })
+            .is_none(),
+            "a pane is never offered next to itself"
+        );
+        let first_pane_row = targets
+            .iter()
+            .position(|(t, _)| matches!(t, MoveTarget::NextTo { .. }))
+            .unwrap();
+        assert_eq!(
+            targets[first_pane_row].0,
+            MoveTarget::NextTo {
+                pane: b,
+                axis: Axis::Col
+            },
+            "panes in the current tab come first"
+        );
+    }
+
+    #[test]
+    fn move_next_to_a_pane_in_another_tab_collapses_the_emptied_source_tab() {
+        let _env = crate::persist::test_env("pane-move-next-to-tab");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(120, 40, tx).unwrap();
+        let a = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let b = app.layout().focus;
+        app.run_cmd(crate::app::keys::Cmd::NewTab);
+        let c = app.layout().focus;
+
+        // `a` is alone in tab 0; moving it below `c` removes tab 0, so `c`'s tab
+        // shifts from index 2 to 1.
+        let moved = app
+            .move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: c,
+                    axis: Axis::Row,
+                },
+            )
+            .unwrap();
+        assert_eq!(moved.tab, 1);
+        assert_eq!(app.ws().tabs.len(), 2);
+        assert_eq!(app.ws().active_tab, 1);
+        assert!(app.ws().tabs[0].layout.contains(b));
+        assert!(app.ws().tabs[1].layout.contains(a) && app.ws().tabs[1].layout.contains(c));
+        assert_eq!(app.layout().focus, a);
+        let area = Rect::new(0, 0, 120, 40);
+        assert!(
+            app.layout().pane_rect(area, a).unwrap().y > app.layout().pane_rect(area, c).unwrap().y
+        );
+        assert!(app.panes.contains_key(&a), "the moved pane keeps its PTY");
+
+        assert_eq!(
+            app.move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: a,
+                    axis: Axis::Col
+                }
+            ),
+            Err(PaneMoveError::SamePane)
+        );
+        let before = app.ws().tabs[1].layout.leaves();
+        app.create_workspace_at(std::env::temp_dir());
+        let other = app.layout().focus;
+        assert_eq!(
+            app.move_pane_to_tab(
+                a,
+                MoveTarget::NextTo {
+                    pane: other,
+                    axis: Axis::Col
+                }
+            ),
+            Err(PaneMoveError::TargetPaneNotFound),
+            "a pane only moves within its own workspace"
+        );
+        assert_eq!(
+            app.workspaces[0].tabs[1].layout.leaves(),
+            before,
+            "failure is atomic"
+        );
     }
 
     #[test]
