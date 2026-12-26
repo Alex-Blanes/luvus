@@ -1573,7 +1573,7 @@ fn apply_pane_env(
     // This session's exact binary, so an agent can use `$LUVUS_BIN_PATH`
     // instead of a `luvus` on PATH that may be an older install with a
     // different CLI (skill/binary skew). Matches the server it talks to.
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::platform::current_exe() {
         cmd.env("LUVUS_BIN_PATH", &exe);
         if let Some(path) = path_with_server_binary(&exe, std::env::var_os("PATH")) {
             cmd.env("PATH", path);

@@ -134,6 +134,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.get(1).map(String::as_str) == Some(session::RELAUNCH_SUCCESSOR_ROLE) {
+        if args.len() != 2 {
+            return Err(anyhow!("invalid internal relaunch invocation"));
+        }
+        let selected = session::active_name();
+        let result = session::run_relaunch_successor(selected.as_deref());
+        match &result {
+            Ok(()) => persist::log_event("relaunch successor done"),
+            Err(error) => persist::log_event(&format!("relaunch successor failed error={error}")),
+        }
+        return result.map_err(anyhow::Error::msg);
+    }
+
     // One-time local cleanup of the old default-on skill installation. This
     // never downloads or installs a skill; it only removes legacy managed
     // global pointers and exact known auto-installed files.
@@ -801,7 +814,7 @@ fn remote_client_info(args: &[String]) -> Result<()> {
         .filter(|path| Path::new(path).is_absolute())
         .cloned()
         .unwrap_or_else(|| {
-            std::env::current_exe()
+            crate::platform::current_exe()
                 .unwrap_or_default()
                 .display()
                 .to_string()
@@ -1008,7 +1021,7 @@ fn spawn_server() -> Result<()> {
 #[cfg(windows)]
 fn spawn_server() -> Result<()> {
     use std::os::windows::process::CommandExt;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(crate::platform::current_exe()?);
     command
         .arg("server")
         .env_remove("LUVUS_SOCKET_PATH")

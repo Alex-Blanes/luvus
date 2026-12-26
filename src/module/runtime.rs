@@ -133,7 +133,7 @@ fn base_env(module: &InstalledModule, module_token: &str, ctx: &Value) -> Vec<(S
     if let Some(name) = crate::session::active_name() {
         env.push((crate::session::SESSION_ENV_VAR.to_string(), name));
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = crate::platform::current_exe() {
         env.push(("LUVUS_BIN_PATH".to_string(), exe.display().to_string()));
     }
     env

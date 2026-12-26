@@ -577,7 +577,7 @@ fn server_start_command(name: Option<&str>) -> Result<Command, String> {
     if let Some(name) = name {
         validate_name(name)?;
     }
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable = crate::platform::current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
     #[cfg(unix)]
     let role = launch::SERVER_ROLE;
@@ -596,6 +596,51 @@ fn server_start_command(name: Option<&str>) -> Result<Command, String> {
     Ok(command)
 }
 
+/// Private route of the process a relaunching server leaves behind.
+pub(crate) const RELAUNCH_SUCCESSOR_ROLE: &str = "__relaunch-successor";
+/// How long the successor waits for the old server to let go of its endpoints.
+const RELAUNCH_EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Head start for a same-machine client, which also respawns the server. Letting
+/// it win keeps it from attaching to a half-restored server and judging it dead.
+const RELAUNCH_CLIENT_GRACE: Duration = Duration::from_secs(1);
+
+fn relaunch_successor_command(executable: PathBuf, name: Option<&str>) -> Command {
+    let mut command = Command::new(executable);
+    command
+        .arg("--session")
+        .arg(name.unwrap_or(DEFAULT_SESSION_NAME))
+        .arg(RELAUNCH_SUCCESSOR_ROLE)
+        .env_remove("LUVUS_SOCKET_PATH")
+        .env_remove(SESSION_ENV_VAR)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach_server_command(&mut command);
+    command
+}
+
+/// Called by the server on its way out. Not waited for: it outlives us.
+pub(crate) fn spawn_relaunch_successor(name: Option<&str>) -> Result<u32, String> {
+    let executable = crate::platform::current_exe().map_err(|error| error.to_string())?;
+    relaunch_successor_command(executable, name)
+        .spawn()
+        .map(|child| child.id())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn run_relaunch_successor(name: Option<&str>) -> Result<(), String> {
+    let deadline = Instant::now() + RELAUNCH_EXIT_TIMEOUT;
+    while session_info(name).running {
+        if Instant::now() >= deadline {
+            return Err("the old server did not exit".to_string());
+        }
+        std::thread::sleep(STOP_POLL_INTERVAL);
+    }
+    std::thread::sleep(RELAUNCH_CLIENT_GRACE);
+    // Idempotent: a no-op if a client brought the server back first.
+    start_session(name).map(|_| ())
+}
+
 pub fn restart_session(name: Option<&str>) -> Result<SessionInfo, String> {
     if session_info(name).running {
         stop_session(name)?;
@@ -610,7 +655,7 @@ pub fn restart_session_via_helper(name: Option<&str>) -> Result<SessionInfo, Str
     if let Some(name) = name {
         validate_name(name)?;
     }
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable = crate::platform::current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
     command
         .arg("--session")
@@ -732,6 +777,21 @@ pub(crate) fn clear_explicit_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_relaunch_successor_targets_the_same_session() {
+        for (name, selector) in [(None, "default"), (Some("work"), "work")] {
+            let command = relaunch_successor_command(PathBuf::from("luvus"), name);
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(args, ["--session", selector, RELAUNCH_SUCCESSOR_ROLE]);
+            let removed: Vec<_> = command
+                .get_envs()
+                .filter_map(|(key, value)| value.is_none().then_some(key))
+                .collect();
+            assert!(removed.contains(&std::ffi::OsStr::new("LUVUS_SOCKET_PATH")));
+            assert!(removed.contains(&std::ffi::OsStr::new(SESSION_ENV_VAR)));
+        }
+    }
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()

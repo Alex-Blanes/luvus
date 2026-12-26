@@ -300,7 +300,7 @@ pub fn run_cli(args: &[String]) -> Result<i32> {
         "Luvus {latest} is available (current: {}).",
         installed_label()
     );
-    let executable = std::env::current_exe().context("find the running Luvus binary")?;
+    let executable = crate::platform::current_exe().context("find the running Luvus binary")?;
     let executable = executable.canonicalize().unwrap_or(executable);
     let channel = classify_install(&executable, crate::platform::home_dir().as_deref());
 
@@ -750,6 +750,16 @@ fn check_once(tx: &Sender<AppEvent>, url: &str, auto_install: bool) {
     let Some(release) = fetch_release(url).filter(is_newer_build) else {
         return;
     };
+    // This process already put that build on disk; it loads on the next restart.
+    // Without this, every check until then downloads and rewrites it again.
+    if INSTALLED_BUILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(&release.label())
+    {
+        return;
+    }
     if !auto_install {
         let _ = tx.send(AppEvent::UpdateAvailable(release.label()));
         return;
@@ -769,6 +779,7 @@ fn check_once(tx: &Sender<AppEvent>, url: &str, auto_install: bool) {
     match install_in_place(&release) {
         Ok(true) => {
             crate::persist::log_event(&format!("update install ok build={}", release.label()));
+            *INSTALLED_BUILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(release.label());
             let _ = tx.send(AppEvent::SelfUpdateInstalled(release.label()));
         }
         // Not ours to replace (Homebrew, cargo, an OS package). Nothing failed,
@@ -795,6 +806,9 @@ pub fn installing() -> bool {
 
 /// Set while [`install_direct_release`] is downloading and swapping the binary.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// The build a background install last put on disk in this process.
+static INSTALLED_BUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(crate) fn set_installing(value: bool) {
     INSTALLING.store(value, Ordering::Release);
@@ -825,7 +839,7 @@ fn check_upstream_once(tx: &Sender<AppEvent>, url: &str) {
 /// Download and swap in a newer fork build, in the background, for a direct
 /// install only. `Ok(false)` means "not ours to touch", which is not an error.
 fn install_in_place(release: &ForkRelease) -> Result<bool> {
-    let executable = std::env::current_exe().context("find the running Luvus binary")?;
+    let executable = crate::platform::current_exe().context("find the running Luvus binary")?;
     let executable = executable.canonicalize().unwrap_or(executable);
     if classify_install(&executable, crate::platform::home_dir().as_deref())
         != InstallChannel::Direct
@@ -914,6 +928,22 @@ fn try_cmd(prog: &str, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After an update Linux reports the running binary as `... (deleted)`,
+    /// which used to classify as unknown and skip every later install.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_binary_is_still_a_direct_install() {
+        let installed = Path::new("/home/alice/.local/bin/luvus");
+        let executable = crate::platform::strip_deleted(
+            PathBuf::from("/home/alice/.local/bin/luvus (deleted)"),
+            |path| path == installed,
+        );
+        assert_eq!(
+            classify_install(&executable, Some(Path::new("/home/alice"))),
+            InstallChannel::Direct
+        );
+    }
 
     #[test]
     fn newer_compares_semver_with_optional_v() {

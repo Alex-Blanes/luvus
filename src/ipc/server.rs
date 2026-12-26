@@ -616,13 +616,10 @@ pub fn run() -> Result<()> {
         // anyone is told to go, so the successor restores from a session that
         // is current rather than up to two seconds stale. Only the foreground
         // client comes back: it is the one whose terminal the user is looking
-        // at, and two clients racing to respawn the server would fight over the
-        // startup lock.
+        // at.
         if app.relaunch_requested {
-            // Nothing is attached, so nothing can bring the server back: the
-            // display client is the process that survives the swap and respawns
-            // it. Exiting here would be `server.stop` wearing another name, and
-            // the session would stay down until someone ran `luvus` again.
+            // With nothing attached nobody would see the session come back, so
+            // the relaunch is refused rather than run blind.
             app.relaunch_requested = false;
             match relaunch_plan(&clients, foreground) {
                 None => {
@@ -638,6 +635,17 @@ pub fn run() -> Result<()> {
                     // The snapshot is written by the final save after this loop,
                     // which runs before the server lets go of its endpoints —
                     // and the successor waits for exactly that.
+                    // The server brings itself back: the foreground client may
+                    // be on another machine, or gone before it can.
+                    let session = crate::session::active_name();
+                    match crate::session::spawn_relaunch_successor(session.as_deref()) {
+                        Ok(pid) => {
+                            persist::log_event(&format!("relaunch successor spawned pid={pid}"))
+                        }
+                        Err(error) => {
+                            persist::log_event(&format!("relaunch successor failed error={error}"))
+                        }
+                    }
                     for (id, message) in plan {
                         if let Some(client) = clients.remove(&id) {
                             let _ = client.send_control(message);
@@ -1402,7 +1410,7 @@ fn relaunch_plan(clients: &Clients, foreground: Option<u64>) -> Option<Vec<(u64,
                 let reason = if id == foreground {
                     protocol::RELAUNCH_REASON
                 } else {
-                    "server restarting"
+                    protocol::RESTARTING_REASON
                 };
                 let message = ServerMessage::ServerShutdown {
                     reason: reason.into(),
@@ -3351,7 +3359,7 @@ mod tests {
             _ => panic!("client {id} is not told the server is going"),
         };
         assert_eq!(reason(7), crate::ipc::protocol::RELAUNCH_REASON);
-        assert_ne!(reason(9), crate::ipc::protocol::RELAUNCH_REASON);
+        assert_eq!(reason(9), crate::ipc::protocol::RESTARTING_REASON);
 
         // Headless, or a foreground id that has already gone away: refuse, so
         // the restart never degrades into a plain stop.

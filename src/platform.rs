@@ -2,6 +2,24 @@
 
 use std::path::{Path, PathBuf};
 
+/// `std::env::current_exe`, except that on Linux a binary replaced on disk (an
+/// update) no longer reads as `<path> (deleted)`: the file now at that path is
+/// the one to classify, relaunch and hand to panes.
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let executable = strip_deleted(executable, Path::exists);
+    Ok(executable)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn strip_deleted(path: PathBuf, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_suffix(" (deleted)")) {
+        Some(replaced) if !exists(&path) && exists(Path::new(replaced)) => replaced.into(),
+        _ => path,
+    }
+}
+
 /// Physical directory identity, used to reject a replacement checkout at an
 /// already-confirmed worktree path. Neither a path nor a Git branch alone is
 /// stable across removal and recreation.
@@ -2220,6 +2238,7 @@ const SPAWNS_WITHOUT_NO_WINDOW: &[&str] = &[
     "main.rs:spawn_server",                  // sets DETACHED_PROCESS itself
     "session.rs:server_start_command",       // `detach_server_command` sets its flags
     "session.rs:restart_session_via_helper", // same
+    "session.rs:relaunch_successor_command", // same
     "session/launch.rs:run_helper",          // same, and unix-only
     // `run_gate_command`'s spawn, which does call `no_window` — just past the
     // scanner's window, behind a nested `fn read_tail_capped` that takes the name.
@@ -3098,5 +3117,22 @@ mod acl_tests {
         let reopened = std::fs::File::open(&path).unwrap();
         assert!(!opened_file_is_user_private(&reopened));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod current_exe_tests {
+    use super::strip_deleted;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_replaced_binary_resolves_to_the_file_now_on_disk() {
+        let raw = PathBuf::from("/h/.local/bin/luvus (deleted)");
+        let new = Path::new("/h/.local/bin/luvus");
+        assert_eq!(strip_deleted(raw.clone(), |p| p == new), new);
+        // Nothing took its place, or the suffix is really part of the name.
+        assert_eq!(strip_deleted(raw.clone(), |_| false), raw);
+        assert_eq!(strip_deleted(raw.clone(), |_| true), raw);
+        assert_eq!(strip_deleted(new.into(), |_| true), new);
     }
 }

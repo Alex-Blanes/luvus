@@ -120,7 +120,7 @@ fn dispatch(method: &str, params: &Value) -> Result<Value, HostError> {
             let sessions = crate::session::list_sessions()
                 .map_err(|error| HostError::new("session_list_failed", error.to_string()))?;
             let running = sessions.iter().filter(|session| session.running).count();
-            let executable = std::env::current_exe()
+            let executable = crate::platform::current_exe()
                 .map_err(|error| HostError::new("host_info_failed", error.to_string()))?;
             Ok(json!({
                 "type":"host_info",
