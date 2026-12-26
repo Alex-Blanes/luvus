@@ -87,7 +87,7 @@ fn install() -> Result<()> {
         Some(PROMPT_HOOK_TIMEOUT_SECS),
     );
     fs::write(config, serde_json::to_string_pretty(&value)?)?;
-    fs::write(&script, script_for(&std::env::current_exe()?)?)?;
+    fs::write(&script, script_for(&crate::platform::current_exe()?)?)?;
     integration::set_executable(&script)?;
     Ok(())
 }
@@ -100,7 +100,7 @@ fn install() -> Result<()> {
 fn install() -> Result<()> {
     integration::install_windows_hook(
         &spec(),
-        &powershell_script_for(&std::env::current_exe()?)?,
+        &powershell_script_for(&crate::platform::current_exe()?)?,
         &[("UserPromptSubmit", Some(PROMPT_HOOK_TIMEOUT_SECS))],
         &integration::windows_hook_command(&spec().dir, "codex")?,
     )
@@ -112,7 +112,7 @@ fn uninstall() -> Result<()> {
 
 #[cfg(not(windows))]
 fn is_installed() -> bool {
-    std::env::current_exe()
+    crate::platform::current_exe()
         .ok()
         .and_then(|binary| script_for(&binary).ok())
         .is_some_and(|script| {

@@ -166,7 +166,7 @@ pub(super) fn run_helper() -> io::Result<()> {
     let mut control = UnixStream::from(input);
     control.set_read_timeout(Some(super::START_TIMEOUT + Duration::from_secs(5)))?;
     control.set_write_timeout(Some(super::START_TIMEOUT))?;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(crate::platform::current_exe()?);
     command
         .arg("--session")
         .arg(super::display_name())

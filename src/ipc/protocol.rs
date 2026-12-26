@@ -190,6 +190,8 @@ where
 /// a fork-only variant shifts every later one and breaks the handshake with
 /// official Luvus servers, which speak the same protocol version.
 pub const RELAUNCH_REASON: &str = "luvus:relaunch";
+/// What every other attached client is told during that same relaunch.
+pub const RESTARTING_REASON: &str = "server restarting";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub enum ServerMessage {

@@ -399,7 +399,7 @@ impl Drop for Inner {
 }
 
 fn start_child(session: String, control: bool, layout: bool) -> Result<Inner, UhpError> {
-    let executable = std::env::current_exe()
+    let executable = crate::platform::current_exe()
         .map_err(|error| UhpError::unavailable(format!("cannot locate luvus: {error}")))?;
     let mut command = Command::new(executable);
     command

@@ -431,7 +431,7 @@ fn ensure_planned_path(planned: &str, installed: String) -> Result<String> {
 }
 
 fn local_binary_for(target: RemoteTarget) -> Option<PathBuf> {
-    let executable = std::env::current_exe().ok()?;
+    let executable = crate::platform::current_exe().ok()?;
     if local_target() == Some(target) && usable_local_binary(&executable, target) {
         return Some(executable);
     }

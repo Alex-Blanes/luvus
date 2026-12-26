@@ -385,7 +385,7 @@ pub(crate) fn windows_hook_installed(
 /// directly (~50 ms); any other keeps upstream's encoded PowerShell command.
 #[cfg(any(windows, test))]
 pub(crate) fn windows_hook_command(dir: &Path, agent: &str) -> Result<String> {
-    match std::env::current_exe()
+    match crate::platform::current_exe()
         .ok()
         .and_then(|binary| direct_hook_command(&binary, agent))
     {

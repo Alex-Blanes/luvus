@@ -3080,7 +3080,7 @@ fn automation_agent_launch_line(
     // Shell startup files may reorder PATH after the PTY environment is set.
     // Invoke the owning server binary directly so debug, release, and named
     // sessions cannot accidentally route through a different Luvus install.
-    let executable = std::env::current_exe()
+    let executable = crate::platform::current_exe()
         .map_err(|error| format!("could not resolve the Luvus automation runner: {error}"))?;
     Ok(AutomationWorkerLaunch {
         executable: executable.to_string_lossy().into_owned(),

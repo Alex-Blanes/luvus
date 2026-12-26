@@ -915,7 +915,7 @@ pub(super) fn switch_session_process(name: &str) -> Result<()> {
 /// Resolving the executable path again is deliberate: after an update that is
 /// where the *new* binary lives.
 pub(crate) fn spawn_successor(args: &[String]) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::platform::current_exe()?;
     let mut command = std::process::Command::new(exe);
     command.args(args).env_remove("LUVUS_SOCKET_PATH");
     #[cfg(unix)]

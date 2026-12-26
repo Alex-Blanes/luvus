@@ -1492,6 +1492,16 @@ fn transition_disconnected_endpoint(
     endpoint.backoff = (endpoint.backoff * 2).min(RECONNECT_MAX);
 }
 
+fn is_restart_reason(reason: &str) -> bool {
+    reason == protocol::RELAUNCH_REASON || reason == protocol::RESTARTING_REASON
+}
+
+/// A shutdown that must not be reconnected to. A relaunching server comes back
+/// by itself, so its EOF takes the ordinary bounded reconnect.
+fn is_explicit_stop(message: &ServerMessage) -> bool {
+    matches!(message, ServerMessage::ServerShutdown { reason } if !is_restart_reason(reason))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_link_event(
     event: LinkEvent,
@@ -1526,7 +1536,7 @@ fn handle_link_event(
             }
             endpoint_runtime.last_evidence = Instant::now();
             endpoint_runtime.health_probe = None;
-            if matches!(message, ServerMessage::ServerShutdown { .. }) {
+            if is_explicit_stop(&message) {
                 // An explicit server stop is not a network outage. Fence the
                 // ensuing EOF and require a user action to start this session.
                 stop_link(endpoint_runtime);
@@ -2242,7 +2252,13 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
         ServerMessage::Detach if endpoint == *active => {
             return Ok(Some(super::client::ClientExit::Detached));
         }
-        ServerMessage::ServerShutdown { .. } if endpoint == *active => match endpoint {
+        // This client is the one asked to come back, whatever it is showing.
+        ServerMessage::ServerShutdown { reason }
+            if endpoint == Endpoint::Local && reason == protocol::RELAUNCH_REASON =>
+        {
+            return Ok(Some(super::client::ClientExit::Relaunch));
+        }
+        ServerMessage::ServerShutdown { reason } if endpoint == *active => match endpoint {
             Endpoint::Local => return Ok(Some(super::client::ClientExit::ServerStopped)),
             Endpoint::Remote { .. } => {
                 // One remote session ending must not tear down the owner-local
@@ -2250,7 +2266,14 @@ fn handle_surface_message<B: ratatui::backend::Backend<Error = std::io::Error> +
                 // surface immediately; the ensuing link disconnect schedules
                 // the ordinary bounded reconnect for this endpoint.
                 prepare_local_failover(candidate, local_writer, terminal)?;
-                dock.warning = Some("remote session stopped".to_string());
+                dock.warning = Some(
+                    if is_restart_reason(&reason) {
+                        "remote session restarting"
+                    } else {
+                        "remote session stopped"
+                    }
+                    .to_string(),
+                );
                 dock.dirty = true;
             }
         },
@@ -6841,6 +6864,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_relaunching_remote_server_is_not_fenced_as_stopped() {
+        let shutdown = |reason: &str| ServerMessage::ServerShutdown {
+            reason: reason.into(),
+        };
+        assert!(!is_explicit_stop(&shutdown(protocol::RELAUNCH_REASON)));
+        assert!(!is_explicit_stop(&shutdown(protocol::RESTARTING_REASON)));
+        assert!(is_explicit_stop(&shutdown("server stopped")));
+        assert!(is_explicit_stop(&shutdown("server terminated")));
+        assert!(!is_explicit_stop(&ServerMessage::Detach));
+    }
 
     #[test]
     fn local_reader_keeps_colors_consumed_before_the_probe_deadline() {
