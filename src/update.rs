@@ -750,6 +750,16 @@ fn check_once(tx: &Sender<AppEvent>, url: &str, auto_install: bool) {
     let Some(release) = fetch_release(url).filter(is_newer_build) else {
         return;
     };
+    // This process already put that build on disk; it loads on the next restart.
+    // Without this, every check until then downloads and rewrites it again.
+    if INSTALLED_BUILD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(&release.label())
+    {
+        return;
+    }
     if !auto_install {
         let _ = tx.send(AppEvent::UpdateAvailable(release.label()));
         return;
@@ -769,6 +779,7 @@ fn check_once(tx: &Sender<AppEvent>, url: &str, auto_install: bool) {
     match install_in_place(&release) {
         Ok(true) => {
             crate::persist::log_event(&format!("update install ok build={}", release.label()));
+            *INSTALLED_BUILD.lock().unwrap_or_else(|e| e.into_inner()) = Some(release.label());
             let _ = tx.send(AppEvent::SelfUpdateInstalled(release.label()));
         }
         // Not ours to replace (Homebrew, cargo, an OS package). Nothing failed,
@@ -795,6 +806,9 @@ pub fn installing() -> bool {
 
 /// Set while [`install_direct_release`] is downloading and swapping the binary.
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// The build a background install last put on disk in this process.
+static INSTALLED_BUILD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(crate) fn set_installing(value: bool) {
     INSTALLING.store(value, Ordering::Release);
