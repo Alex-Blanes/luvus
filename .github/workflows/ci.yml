@@ -153,6 +153,9 @@ jobs:
 
   binary-size:
     name: macos binary size
+    # This fork: upstream only, like the nix macOS leg. The fork ships no macOS
+    # build, and GitHub stopped staffing this job for it (2026-12-28, ten tries).
+    if: github.repository == 'RizRiyz/luvus'
     # This fork: cross-compiled from the Intel pool (see `macos`); Xcode ships
     # both SDKs, as the release workflow already relies on the other way round.
     runs-on: macos-15-intel
@@ -183,6 +186,8 @@ jobs:
 
   binary-size-intel-macos:
     name: macos Intel binary size
+    # This fork: upstream only, as `binary-size` above.
+    if: github.repository == 'RizRiyz/luvus'
     # This fork: a native build on the Intel pool (see `macos`).
     runs-on: macos-15-intel
     permissions:
