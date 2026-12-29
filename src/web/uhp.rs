@@ -82,7 +82,6 @@ struct Inner {
     port: u16,
     token: String,
     authority: Authority,
-    capabilities: Value,
     allowed: HashSet<String>,
     session: String,
     control: bool,
@@ -233,14 +232,6 @@ impl UhpAccess {
             .lock()
             .expect("web UHP state poisoned")
             .authority
-            .clone()
-    }
-
-    pub fn capabilities(&self) -> Value {
-        self.inner
-            .lock()
-            .expect("web UHP state poisoned")
-            .capabilities
             .clone()
     }
 
@@ -468,15 +459,14 @@ fn start_child(session: String, control: bool, layout: bool) -> Result<Inner, Uh
                 })
             })
             .collect::<Result<HashSet<_>, _>>()?;
-        Ok::<_, UhpError>((descriptor, token, capabilities, allowed))
+        Ok::<_, UhpError>((descriptor, token, allowed))
     })();
     match setup {
-        Ok((descriptor, token, capabilities, allowed)) => Ok(Inner {
+        Ok((descriptor, token, allowed)) => Ok(Inner {
             child,
             port: descriptor.endpoint.port,
             token,
             authority: descriptor.authority,
-            capabilities,
             allowed,
             session,
             control,
@@ -656,6 +646,36 @@ pub(super) fn is_streaming(method: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl UhpAccess {
+        /// Access through a `uhp access` gateway already listening on `port`.
+        pub(in crate::web) fn connected_to(port: u16, allowed: &[&str]) -> Self {
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            Self {
+                inner: Mutex::new(Inner {
+                    child,
+                    port,
+                    token: "token".to_string(),
+                    authority: Authority {
+                        mode: "read_only".to_string(),
+                        scopes: vec!["read".to_string()],
+                        expires_at: None,
+                        expires_on_close: Some(true),
+                    },
+                    allowed: allowed.iter().map(ToString::to_string).collect(),
+                    session: "default".to_string(),
+                    control: false,
+                    layout: false,
+                }),
+                switching: tokio::sync::Mutex::new(()),
+                lost: tokio::sync::Notify::new(),
+            }
+        }
+    }
 
     /// After a server restart the bridge's token is unknown upstream. That
     /// one answer starts a new helper and reaches the browser as retryable.
