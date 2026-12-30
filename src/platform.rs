@@ -2447,9 +2447,9 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            // Test-only modules split into their own files (`…/tests/*.rs`)
-            // never run inside the server either.
-            if rel.starts_with("tests/") || rel.contains("/tests/") {
+            // Test-only modules split into their own files (`…/tests.rs`,
+            // `…/tests/*.rs`) never run inside the server either.
+            if rel.starts_with("tests/") || rel.contains("/tests/") || rel.ends_with("tests.rs") {
                 continue;
             }
             let lines: Vec<&str> = text.lines().collect();
