@@ -1072,6 +1072,10 @@ pub(crate) fn reported_ioctl_cells() -> Option<(u16, u16)> {
 }
 
 fn resolved_cell_pixels() -> (u16, u16) {
+    #[cfg(windows)]
+    if crate::terminal::sixel::active() {
+        return crate::terminal::sixel::CELL_PIXELS;
+    }
     if let Some(size) = reported_ioctl_cells() {
         return size;
     }
@@ -1402,6 +1406,11 @@ pub(crate) fn write_host_graphics(
     if graphics.is_empty() {
         return Ok(());
     }
+    #[cfg(windows)]
+    if crate::terminal::sixel::active() {
+        crate::terminal::sixel::apply(graphics);
+        return Ok(());
+    }
     out.write_all(graphics)
 }
 
@@ -1566,7 +1575,15 @@ where
             .filter(|(x, y, _)| *x < tw && *y < th)
             .map(|(x, y, c)| (*x, *y, c)),
     )?;
+    #[cfg(windows)]
+    if crate::terminal::sixel::active() {
+        crate::terminal::sixel::painted(cells, clear, (tw, th));
+    }
     overlay(backend)?;
+    #[cfg(windows)]
+    if crate::terminal::sixel::active() {
+        crate::terminal::sixel::flush(backend)?;
+    }
     match ime_position(cursor, tw, th) {
         Some((x, y)) => {
             *last_cursor = Some((x, y));

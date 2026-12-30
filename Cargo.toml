@@ -100,6 +100,10 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal",
 # Jiff is local-only: it reads the OS timezone database (with a Windows bundle)
 # and performs no runtime network access.
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+[dev-dependencies]
+png = "0.18"
+
 # `libc` (setsid + macOS proc_pidinfo) is only needed on Unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -109,6 +113,8 @@ libc = "0.2"
 # process snapshot for agent/runtime inspection. `Win32_Storage_FileSystem` is
 # there for the drive-letter bitmask the folder picker lists.
 [target.'cfg(windows)'.dependencies]
+# This fork: the client redraws the server's PNG images as Sixel in Windows Terminal.
+png = "0.18"
 widestring = "1"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",

@@ -98,7 +98,9 @@ is on, each
 Unix client asks its host terminal once: when it attaches, or when the option is
 turned on. Only the reply to that question is taken from keyboard input, for at
 most five seconds. macOS Terminal and Windows Terminal (including WSL shells
-inside it) are never asked, because they do not draw Kitty images. In a terminal
+inside it) are never asked, because they do not draw Kitty images. In this fork,
+the Windows client redraws them as Sixel when it runs in Windows Terminal, which
+needs version 1.22 or newer. In a terminal
 that cannot draw images, each image's own cells show
 `[image: this terminal can't display images]` instead of empty space. The note
 does not cover text beside the image. Each client uses its own terminal's

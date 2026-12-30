@@ -333,6 +333,9 @@ pub(crate) fn request_kitty_graphics(out: &mut impl std::io::Write) -> std::io::
     }
     #[cfg(not(unix))]
     {
+        // Windows Terminal is recognized, not asked (this fork).
+        #[cfg(windows)]
+        crate::ipc::client::remember_graphics_supported(crate::terminal::sixel::active());
         let _ = out;
         Ok(false)
     }
@@ -360,7 +363,11 @@ pub fn probe_kitty_graphics() -> (Option<bool>, Vec<Event>) {
         set_host_reply_window(true, answer.is_none());
         (answer, decode_pending_input(&input))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        (crate::terminal::sixel::active().then_some(true), Vec::new())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         (None, Vec::new())
     }
