@@ -433,6 +433,23 @@ impl AlacrittyEngine {
         rails >= cols - 2
     }
 
+    /// The rail above Claude's input when it carries the session title. As wide
+    /// as a solid one, which every other edge still has to be.
+    fn row_is_claude_titled_rail(&self, row: usize) -> bool {
+        let row = &self.term.grid()[Line(row as i32)];
+        let mut text = String::new();
+        let mut blank = 0;
+        for cell in (0..row.len()).map(|col| &row[Column(col)]) {
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let c = if cell.c == '\0' { ' ' } else { cell.c };
+            blank = if c == ' ' { blank + 1 } else { 0 };
+            text.push(c);
+        }
+        blank <= 2 && super::is_claude_titled_rail(&text)
+    }
+
     fn write_retained_row(&self, index: usize, output: &mut String) -> bool {
         let Ok(index) = i32::try_from(index) else {
             return false;
@@ -833,18 +850,19 @@ impl VtEngine for AlacrittyEngine {
             return ClaudeComposerEvidence::Absent;
         }
 
-        // Claude's input is between two solid full-width rails. Its theme
-        // picker also has a selected `❯` item, but not this live geometry.
+        // Claude's input is between two full-width rails, solid except for the
+        // session title the upper one may carry. Its theme picker also has a
+        // selected `❯` item, but not this live geometry.
         let row_has_prompt = |row: usize| {
             (0..cols.min(3)).any(|col| matches!(grid[Line(row as i32)][Column(col)].c, '❯' | '>'))
         };
         // Bound the search by the visible grid, not an arbitrary input height.
         // A typed divider is not an upper rail: the rail must be immediately
         // followed by Claude's prompt marker. Continue past divider text.
-        let Some(top) = (0..cursor)
-            .rev()
-            .find(|&top| row_has_prompt(top + 1) && self.row_is_rail(top))
-        else {
+        let Some(top) = (0..cursor).rev().find(|&top| {
+            row_has_prompt(top + 1)
+                && (self.row_is_rail(top) || self.row_is_claude_titled_rail(top))
+        }) else {
             return ClaudeComposerEvidence::Absent;
         };
         let prompt = top + 1;
@@ -3821,6 +3839,133 @@ mod tests {
             e.claude_composer_evidence(),
             ClaudeComposerEvidence::Absent,
             "old transcript is not input"
+        );
+    }
+
+    /// Claude's upper rail with `title` set into it, `cols` wide.
+    fn titled_rail(cols: usize, title: &str) -> String {
+        let used = crate::ui::display_width(title) + 3;
+        format!("{} {title} ─", "─".repeat(cols - used))
+    }
+
+    fn claude_evidence(cols: u16, screen: &str) -> ClaudeComposerEvidence {
+        let (tx, _rx) = channel();
+        let mut e = open_engine(cols, 12, tx, budget_for_rows(cols.into(), 2_000));
+        e.advance(screen.as_bytes());
+        e.claude_composer_evidence()
+    }
+
+    #[test]
+    fn claude_composer_accepts_a_session_title_in_its_upper_rail() {
+        for (cols, title) in [
+            (109, "Migración a otro año"),
+            (40, "Arreglar la conexión"),
+            (40, "🎄 Bolas de Navidad 🎁"),
+            (40, "日本語のタイトル"),
+            (40, "uno ── dos ─ tres"),
+            // As narrow as it gets: one `─` at each side of the title.
+            (12, "Título…"),
+            (12, "Título l"),
+            (12, "題名題名"),
+            (8, "Rust"),
+        ] {
+            let rail = "─".repeat(cols);
+            let titled = titled_rail(cols, title);
+            for input in ["", "draft"] {
+                let screen = format!(
+                    "\x1b[6;1H{titled}\x1b[7;1H❯\u{a0}{input}\x1b[8;1H{rail}\x1b[7;{}H",
+                    3 + input.len()
+                );
+                assert_eq!(
+                    claude_evidence(cols as u16, &screen),
+                    ClaudeComposerEvidence::Ready,
+                    "{cols} {titled}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_composer_takes_a_title_only_in_its_own_upper_rail() {
+        let rail = "─".repeat(40);
+        let titled = titled_rail(40, "Título");
+        let screen = |top: &str, bottom: &str| {
+            format!("\x1b[6;1H{top}\x1b[7;1H❯\u{a0}\x1b[8;1H{bottom}\x1b[7;3H")
+        };
+        let short = titled_rail(37, "Título");
+        let indented = format!("  {}", titled_rail(38, "Título"));
+        let left = format!("─ Título {}", "─".repeat(31));
+        let centred = format!("{0} Título {0}", "─".repeat(16));
+        let untitled = format!("{}   ─", "─".repeat(36));
+        let unclosed = format!("{} Título", "─".repeat(33));
+        for (top, bottom) in [
+            (titled.as_str(), titled.as_str()),
+            (rail.as_str(), titled.as_str()),
+            (titled.as_str(), ""),
+            (short.as_str(), rail.as_str()),
+            (indented.as_str(), rail.as_str()),
+            (left.as_str(), rail.as_str()),
+            (centred.as_str(), rail.as_str()),
+            (untitled.as_str(), rail.as_str()),
+            (unclosed.as_str(), rail.as_str()),
+        ] {
+            assert_eq!(
+                claude_evidence(40, &screen(top, bottom)),
+                ClaudeComposerEvidence::Absent,
+                "{top:?} {bottom:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_titled_rail_does_not_revive_menus_or_old_prompts() {
+        let rail = "─".repeat(40);
+        let titled = titled_rail(40, "Título");
+        let old = format!("\x1b[1;1H{titled}\x1b[2;1H❯ old prompt\x1b[3;1H{rail}");
+
+        // The theme picker, alone and below a composer it left behind.
+        let picker =
+            "\x1b[6;1HChoose the text style\x1b[7;1H❯ 2. Dark mode\x1b[8;1H╌╌╌╌╌╌╌╌╌╌\x1b[7;4H";
+        // A prompt in the transcript, under a divider Claude wrote.
+        let quoted = format!(
+            "\x1b[1;1H  {}\x1b[2;1H❯ old prompt\x1b[8;1H{rail}\x1b[7;3H",
+            titled_rail(38, "Título")
+        );
+        for screen in [picker.to_string(), format!("{old}{picker}"), quoted] {
+            assert_eq!(
+                claude_evidence(40, &screen),
+                ClaudeComposerEvidence::Absent,
+                "{screen:?}"
+            );
+        }
+
+        // With a rail below the cursor, an old composer stays as ambiguous as
+        // it is without a title.
+        assert_eq!(
+            claude_evidence(40, &format!("{old}\x1b[9;1H{rail}\x1b[7;2H")),
+            ClaudeComposerEvidence::Ambiguous
+        );
+    }
+
+    #[test]
+    fn claude_composer_ignores_a_titled_divider_typed_into_it() {
+        let rail = "─".repeat(40);
+        // Claude indents every line of the input, also this one.
+        let typed = format!(
+            "\x1b[4;1H  {}\x1b[5;1H  > quoted\x1b[7;1H{rail}\x1b[5;11H",
+            titled_rail(38, "nota")
+        );
+        for top in [rail.clone(), titled_rail(40, "Título")] {
+            assert_eq!(
+                claude_evidence(40, &format!("\x1b[2;1H{top}\x1b[3;1H❯ input{typed}")),
+                ClaudeComposerEvidence::Ready,
+                "the composer's own rail is found above it"
+            );
+        }
+        assert_eq!(
+            claude_evidence(40, &typed),
+            ClaudeComposerEvidence::Absent,
+            "the divider alone is not a composer"
         );
     }
 

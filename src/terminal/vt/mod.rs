@@ -343,6 +343,18 @@ pub enum ClaudeComposerEvidence {
     Ambiguous,
 }
 
+/// Whether `line` is the rail above Claude's input with the session title set
+/// into it: `────── Fix the bridge ─`. Claude draws it from the first column and
+/// closes it with a single `─`. A divider typed into the input is indented, and
+/// a heading in the output (`─ Worked for 1m ───`) is not closed that way.
+pub(crate) fn is_claude_titled_rail(line: &str) -> bool {
+    line.trim_end()
+        .strip_prefix('─')
+        .and_then(|rest| rest.trim_start_matches('─').strip_prefix(' '))
+        .and_then(|rest| rest.strip_suffix(" ─"))
+        .is_some_and(|title| !title.trim().is_empty())
+}
+
 impl RetainedRowLayout {
     pub(crate) fn new(whitespace: Vec<bool>, has_text: bool) -> Self {
         Self {
