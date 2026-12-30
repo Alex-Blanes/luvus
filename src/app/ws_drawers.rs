@@ -267,12 +267,32 @@ impl App {
         }
     }
 
-    /// Put a conversation at the top of the pinned ones.
+    /// Put a conversation at the top of the pinned ones. One from the AGENTS
+    /// history may have no title yet: a worker looks for it on disk.
     pub(super) fn pin_conversation(&mut self, s: &SessionInfo) {
         let title = self
             .ws_conversation_title(s)
             .unwrap_or_default()
             .to_string();
+        if title.is_empty() {
+            let s = s.clone();
+            // With no worker free the row keeps showing the agent and folder.
+            let _ = self.io_jobs.submit_parallel(self.app_tx.clone(), move |_| {
+                let found = crate::agent::conversation_title(&s);
+                Box::new(move |app| {
+                    let pinned = app
+                        .pinned_conversations
+                        .iter_mut()
+                        .find(|p| p.session_id == s.session_id && p.title.is_empty());
+                    let (Some(pinned), Some(title)) = (pinned, found) else {
+                        return false;
+                    };
+                    pinned.title = title;
+                    app.session_dirty = true;
+                    true
+                })
+            });
+        }
         self.pinned_conversations
             .retain(|p| p.session_id != s.session_id);
         self.pinned_conversations.insert(
@@ -673,6 +693,18 @@ mod tests {
         {
             app.config.shell = "/bin/cat".into();
         }
+        // Pinned before any scan: its title is read from disk.
+        app.pin_conversation(&SessionInfo {
+            agent: "claude".into(),
+            session_id: "one".into(),
+            cwd: work.clone(),
+            updated: SystemTime::now(),
+        });
+        while app.pinned_conversations[0].title.is_empty() {
+            app.handle_event(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        }
+        assert_eq!(app.pinned_conversations[0].title, "title one");
+
         app.keep_pinned_closed("mine".into(), work.clone());
         let scan = |app: &mut App| {
             app.scan_ws_conversations(true);

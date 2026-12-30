@@ -146,6 +146,15 @@ pub fn conversations(folders: &[PathBuf], limit: usize) -> Conversations {
     (by_folder, titles)
 }
 
+/// The title a conversation has in its agent's store (this fork), known only
+/// for Claude. Reads disk: call it off the app loop.
+pub fn conversation_title(s: &SessionInfo) -> Option<String> {
+    if s.agent != "claude" || !safe_session_id(&s.session_id) {
+        return None;
+    }
+    claude::sessions::title(&claude::sessions::base(), &s.cwd, &s.session_id)
+}
+
 /// The most recent native session id for `agent` running in `cwd`, discovered
 /// from the agent's on-disk store. `None` if there is nothing to resume or the
 /// agent isn't one we can introspect.
