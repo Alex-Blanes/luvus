@@ -4,6 +4,8 @@ use std::net::{Shutdown, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,6 +20,9 @@ const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 /// How often the supervisor checks that the `uhp access` helper is running.
 const HELPER_POLL: Duration = Duration::from_secs(2);
 const MAX_RECOVERY_BACKOFF: Duration = Duration::from_secs(30);
+/// How long a helper may take to revoke its token before it is killed.
+#[cfg(unix)]
+const HELPER_STOP_GRACE: Duration = Duration::from_secs(2);
 /// What the Luvus server answers to a token it does not know, as it does to
 /// this bridge's delegated token once the server has restarted.
 const TOKEN_LOST: &str = "invalid or expired auth token";
@@ -196,11 +201,7 @@ impl UhpAccess {
         .await
         .map_err(|error| UhpError::unavailable(error.to_string()))??;
         if let Some(next) = next {
-            let mut old = std::mem::replace(
-                &mut *self.inner.lock().expect("web UHP state poisoned"),
-                next,
-            );
-            terminate(&mut old.child);
+            self.replace_helper(next);
             eprintln!("Luvus Web: UHP access restored.");
         }
         Ok(())
@@ -364,15 +365,22 @@ impl UhpAccess {
         if current == name {
             return Ok(target);
         }
-        let access = Arc::clone(self);
         let next_name = name.clone();
         let next = tokio::task::spawn_blocking(move || start_child(next_name, control, layout))
             .await
             .map_err(|error| UhpError::unavailable(error.to_string()))??;
-        let mut inner = access.inner.lock().expect("web UHP state poisoned");
-        let mut old = std::mem::replace(&mut *inner, next);
-        terminate(&mut old.child);
+        self.replace_helper(next);
         Ok(target)
+    }
+
+    /// Stopping the old helper can take a moment, so it happens off the
+    /// bridge's only async thread and without holding the lock.
+    fn replace_helper(&self, next: Inner) {
+        let old = std::mem::replace(
+            &mut *self.inner.lock().expect("web UHP state poisoned"),
+            next,
+        );
+        tokio::task::spawn_blocking(move || drop(old));
     }
 
     fn endpoint(&self) -> (u16, String) {
@@ -628,7 +636,19 @@ fn is_token_lost(code: &str, message: &str) -> bool {
     code == "forbidden" && message == TOKEN_LOST
 }
 
+/// Stop a helper, letting it revoke its delegated token first: the server
+/// keeps a limited number of them, each for up to 24 hours. Windows has no
+/// signal to ask with, so there the token stays until it expires.
 fn terminate(child: &mut Child) {
+    #[cfg(unix)]
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: the child has not been reaped, so the pid is still its own.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + HELPER_STOP_GRACE;
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -687,5 +707,31 @@ mod tests {
         assert!(is_token_lost(&error.code, &error.message));
         assert!(!is_token_lost("forbidden", "auth token scope denied"));
         assert!(!is_token_lost("unavailable", TOKEN_LOST));
+    }
+
+    /// A helper revokes its token when asked to stop, so it gets the time to.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_is_asked_to_stop_before_it_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let stop = |on_term: &str| {
+            let mut child = Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("trap '{on_term}' TERM; echo; while :; do sleep 0.05; done"),
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // The trap is set once the shell has printed its line.
+            BufReader::new(child.stdout.as_mut().unwrap())
+                .read_line(&mut String::new())
+                .unwrap();
+            terminate(&mut child);
+            child.wait().unwrap()
+        };
+        assert_eq!(stop("exit 7").code(), Some(7));
+        assert_eq!(stop("").signal(), Some(libc::SIGKILL));
     }
 }
