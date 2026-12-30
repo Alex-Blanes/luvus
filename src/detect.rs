@@ -1231,9 +1231,10 @@ fn claude_live_screen(screen: &str) -> Option<&str> {
         !line.is_empty() && line.chars().all(|c| c == '─')
     };
     let is_prompt = |line: &str| line.chars().take(3).any(|c| matches!(c, '❯' | '>'));
-    let rail = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&i| is_rail(lines[i]) && is_prompt(lines[i + 1]))?;
+    let rail = (0..lines.len().saturating_sub(1)).rev().find(|&i| {
+        (is_rail(lines[i]) || crate::terminal::vt::is_claude_titled_rail(lines[i]))
+            && is_prompt(lines[i + 1])
+    })?;
     // Claude's status block is its status line followed only by indented
     // detail (tips, to-dos). A column-0 line nearer the input box is
     // conversation, so nothing above it can be the live status line.
@@ -3325,6 +3326,22 @@ Would you like to proceed?
             claude_detection(CLAUDE_IDLE_BELOW_MENU_WORDS, "Action required", Some(true));
         assert_eq!(detection.state, State::Blocked);
         assert_eq!(detection.rule_region, Some("title"));
+    }
+
+    /// The session title in the upper rail changes neither the state nor where
+    /// the live part of the screen starts.
+    #[test]
+    fn a_titled_rail_reads_as_a_solid_one() {
+        let solid = "─".repeat(80);
+        let titled = format!("{} Arreglar la conexión ─", "─".repeat(57));
+        let screen = CLAUDE_IDLE_BELOW_MENU_WORDS.replacen(&solid, &titled, 1);
+        assert_ne!(screen, CLAUDE_IDLE_BELOW_MENU_WORDS);
+        assert_eq!(
+            claude_live_screen(&screen).map(|live| live.lines().count()),
+            claude_live_screen(CLAUDE_IDLE_BELOW_MENU_WORDS).map(|live| live.lines().count()),
+        );
+        let detection = claude_detection(&screen, "✳ Claude Code", Some(true));
+        assert_eq!(detection.state, State::Idle);
     }
 
     #[test]
