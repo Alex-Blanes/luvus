@@ -5,6 +5,9 @@
 //! `pinned_closed_workspaces`. The server renders the sidebar, so none of this
 //! crosses the client protocol.
 //!
+//! Pinned also keeps agent conversations, by session id: the row goes to the
+//! pane running it, or resumes it when none is.
+//!
 //! A row whose folder holds old agent conversations unfolds to list them, and
 //! clicking one reopens the workspace resuming it. They are read from disk on a
 //! worker, and only for the rows of an unfolded drawer.
@@ -16,7 +19,8 @@ use std::time::SystemTime;
 use super::{ws_name, App};
 use crate::agent::SessionInfo;
 use crate::i18n::Catalog;
-use crate::persist::ClosedWorkspace;
+use crate::ids::PaneId;
+use crate::persist::{ClosedWorkspace, PinnedConversation};
 use crate::platform::same_path;
 
 /// Rows the History drawer shows at most.
@@ -54,6 +58,11 @@ pub enum WsDrawerHit {
     Resume(PathBuf, String),
     Pin(PathBuf),
     Remove(WsDrawer, PathBuf),
+    /// Pin that session id, one of the folder's conversations.
+    PinConversation(PathBuf, String),
+    UnpinConversation(String),
+    /// Go to the pinned conversation, resuming it when no pane runs it.
+    OpenConversation(String),
 }
 
 /// The old conversations of the folders in the drawers, as last read from disk.
@@ -179,14 +188,155 @@ impl App {
         else {
             return;
         };
+        self.reopen_workspace_resuming(folder, &s);
+    }
+
+    fn reopen_workspace_resuming(&mut self, folder: PathBuf, s: &SessionInfo) {
         let Some(resume) = crate::agent::resume_command(&s.agent, &s.session_id) else {
             return;
         };
         self.sidebar_focus = None;
         if self.create_workspace_at_with_focus(folder.clone(), true, Some(&resume)) {
             crate::persist::remember_workspace(&folder);
-            self.bind_resumed(self.layout().focus, &s);
+            self.bind_resumed(self.layout().focus, s);
         }
+    }
+
+    /// Whether any agent is pinned: lets the AGENTS dock skip a sort per frame.
+    pub(crate) fn has_agent_pins(&self) -> bool {
+        !self.pinned_agents.is_empty() || !self.pinned_conversations.is_empty()
+    }
+
+    pub(crate) fn agent_pinned(&self, pane: PaneId) -> bool {
+        self.pinned_agents.contains(&pane)
+            || self
+                .status
+                .get(&pane)
+                .and_then(|status| status.agent_session.as_ref())
+                .is_some_and(|session| self.conversation_pinned(&session.session_id))
+    }
+
+    pub(crate) fn conversation_pinned(&self, session_id: &str) -> bool {
+        self.pinned_conversations
+            .iter()
+            .any(|p| p.session_id == session_id)
+    }
+
+    pub(super) fn pin_agent(&mut self, pane: PaneId) {
+        self.pinned_agents.insert(pane);
+        self.keep_agent_pins(&[]);
+    }
+
+    pub(super) fn unpin_agent(&mut self, pane: PaneId) {
+        self.pinned_agents.remove(&pane);
+        let session = self.status.get(&pane).and_then(|s| s.agent_session.clone());
+        if let Some(session) = session {
+            self.unpin_conversation(&session.session_id);
+        }
+    }
+
+    /// Move the pins of live agents to their conversations, for those known by
+    /// now, and refresh the pinned titles from `seen`, `(session id, title)`.
+    pub(super) fn keep_agent_pins(&mut self, seen: &[(String, String)]) {
+        let found: Vec<(PaneId, SessionInfo)> = self
+            .pinned_agents
+            .iter()
+            .filter_map(|id| {
+                let session = self.status.get(id)?.agent_session.as_ref()?;
+                crate::agent::resume_command(&session.agent, &session.session_id)?;
+                let s = SessionInfo {
+                    agent: session.agent.clone(),
+                    session_id: session.session_id.clone(),
+                    cwd: self.panes.get(id)?.cwd.clone(),
+                    updated: SystemTime::now(),
+                };
+                Some((*id, s))
+            })
+            .collect();
+        for (id, session) in found {
+            self.pinned_agents.remove(&id);
+            self.pin_conversation(&session);
+            if let Some(title) = self.pane_title(id) {
+                self.pinned_conversations[0].title = title;
+            }
+        }
+        for pinned in &mut self.pinned_conversations {
+            if let Some((_, title)) = seen.iter().find(|(id, _)| *id == pinned.session_id) {
+                pinned.title.clone_from(title);
+            }
+        }
+    }
+
+    /// Put a conversation at the top of the pinned ones.
+    pub(super) fn pin_conversation(&mut self, s: &SessionInfo) {
+        let title = self
+            .ws_conversation_title(s)
+            .unwrap_or_default()
+            .to_string();
+        self.pinned_conversations
+            .retain(|p| p.session_id != s.session_id);
+        self.pinned_conversations.insert(
+            0,
+            PinnedConversation {
+                agent: s.agent.clone(),
+                session_id: s.session_id.clone(),
+                cwd: s.cwd.clone(),
+                title,
+            },
+        );
+        self.session_dirty = true;
+        self.persist_session_now = true;
+    }
+
+    pub(super) fn unpin_conversation(&mut self, session_id: &str) {
+        self.pinned_conversations
+            .retain(|p| p.session_id != session_id);
+        self.session_dirty = true;
+        self.persist_session_now = true;
+    }
+
+    fn open_pinned_conversation(&mut self, session_id: &str) {
+        let live = self.status.iter().find(|(id, status)| {
+            self.panes.contains_key(id)
+                && status
+                    .agent_session
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == session_id)
+        });
+        if let Some((&pane, _)) = live {
+            self.sidebar_focus = None;
+            self.focus_pane_global(pane);
+            return;
+        }
+        let Some(s) = self
+            .pinned_conversations
+            .iter()
+            .find(|p| p.session_id == session_id)
+            .map(|p| SessionInfo {
+                agent: p.agent.clone(),
+                session_id: p.session_id.clone(),
+                cwd: p.cwd.clone(),
+                updated: SystemTime::now(),
+            })
+        else {
+            return;
+        };
+        if !self.workspaces.iter().any(|w| same_path(&w.cwd, &s.cwd)) {
+            self.reopen_workspace_resuming(s.cwd.clone(), &s);
+            return;
+        }
+        // Resuming takes a row of the AGENTS history, which only lists the most
+        // recent conversations: one pinned long ago may not be there.
+        let listed = self
+            .resumable
+            .iter()
+            .position(|r| r.session_id == s.session_id);
+        let row = listed.unwrap_or_else(|| {
+            self.resumable.push(s);
+            self.resumable.len() - 1
+        });
+        self.sidebar_focus = None;
+        self.resume_session(row);
     }
 
     /// A drawer's rows as `(name, folder)`, newest first.
@@ -246,6 +396,16 @@ impl App {
             }
             WsDrawerHit::Resume(path, session_id) => {
                 self.resume_ws_conversation(path, &session_id);
+            }
+            WsDrawerHit::PinConversation(path, session_id) => {
+                let found = self.ws_conversations_in(&path);
+                if let Some(s) = found.iter().find(|s| s.session_id == session_id) {
+                    self.pin_conversation(s);
+                }
+            }
+            WsDrawerHit::UnpinConversation(session_id) => self.unpin_conversation(&session_id),
+            WsDrawerHit::OpenConversation(session_id) => {
+                self.open_pinned_conversation(&session_id);
             }
             WsDrawerHit::Pin(path) => {
                 let name = ws_name(&path);
@@ -567,5 +727,93 @@ mod tests {
         assert_eq!(status.agent, "claude");
         assert_eq!(status.agent_session.as_ref().unwrap().session_id, "one");
         assert!(app.ws_drawer_rows(WsDrawer::Pinned).is_empty());
+    }
+
+    fn claude(session_id: &str) -> crate::app::AgentSession {
+        crate::app::AgentSession {
+            agent: "claude".into(),
+            session_id: session_id.into(),
+        }
+    }
+
+    #[test]
+    fn a_pinned_agent_stays_pinned_by_its_conversation() {
+        let _env = crate::persist::test_env("ws-drawers-pin-agent");
+        let mut app = app();
+        let pane = app.layout().focus;
+
+        // Pinned before the agent said which conversation it runs.
+        app.pin_agent(pane);
+        assert!(app.agent_pinned(pane));
+        assert!(app.pinned_conversations.is_empty());
+        app.status.get_mut(&pane).unwrap().agent_session = Some(claude("one"));
+        app.keep_agent_pins(&[("one".into(), "fix the bridge".into())]);
+        assert!(app.agent_pinned(pane));
+        assert!(app.pinned_agents.is_empty(), "the conversation has the pin");
+        assert_eq!(app.pinned_conversations[0].title, "fix the bridge");
+
+        // The agent gone, its conversation is still pinned, also after a restart.
+        app.status.get_mut(&pane).unwrap().agent_session = None;
+        assert!(!app.agent_pinned(pane));
+        let json = serde_json::to_string(&crate::persist::snapshot(&app)).unwrap();
+        let snap: crate::persist::SessionSnapshot = serde_json::from_str(&json).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::from_snapshot(snap, tx).unwrap();
+        assert!(app.conversation_pinned("one"));
+        assert_eq!(app.pinned_conversations[0].title, "fix the bridge");
+
+        // Whoever runs it next is pinned, and unpinning that agent forgets it.
+        let pane = app.layout().focus;
+        app.status.get_mut(&pane).unwrap().agent_session = Some(claude("one"));
+        assert!(app.agent_pinned(pane));
+        app.unpin_agent(pane);
+        assert!(!app.agent_pinned(pane) && app.pinned_conversations.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_conversation_opens_where_it_belongs() {
+        let _env = crate::persist::test_env("ws-drawers-open-pinned");
+        let mut app = app();
+        // The resumed command is typed into a shell that ignores it.
+        #[cfg(unix)]
+        {
+            app.config.shell = "/bin/cat".into();
+        }
+        let work = dir("open-pinned");
+        app.pin_conversation(&SessionInfo {
+            agent: "claude".into(),
+            session_id: "one".into(),
+            cwd: work.clone(),
+            updated: SystemTime::now(),
+        });
+        let open = WsDrawerHit::OpenConversation("one".into());
+        let session = |app: &App| {
+            let status = &app.status[&app.layout().focus];
+            status.agent_session.as_ref().map(|s| s.session_id.clone())
+        };
+
+        // Its folder closed: the workspace comes back resuming it.
+        let before = app.workspaces.len();
+        app.click_ws_drawer(open.clone());
+        assert_eq!(app.workspaces.len(), before + 1);
+        assert!(same_path(&app.ws().cwd, &work));
+        assert_eq!(session(&app).as_deref(), Some("one"));
+
+        // Already running: go to that pane, without a second one.
+        let (pane, panes) = (app.layout().focus, app.panes.len());
+        app.active_ws = 0;
+        app.click_ws_drawer(open.clone());
+        assert_eq!((app.layout().focus, app.panes.len()), (pane, panes));
+
+        // Folder open but the agent gone: a new tab in that workspace.
+        app.status.get_mut(&pane).unwrap().agent_session = None;
+        app.active_ws = 0;
+        app.click_ws_drawer(open);
+        assert_eq!(app.workspaces.len(), before + 1);
+        assert_eq!(
+            (app.ws().tabs.len(), session(&app).as_deref()),
+            (2, Some("one"))
+        );
+        assert!(app.conversation_pinned("one"), "opening it keeps the pin");
     }
 }

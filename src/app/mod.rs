@@ -2798,6 +2798,8 @@ pub struct App {
     pub(crate) pinned_closed_workspaces: Vec<persist::ClosedWorkspace>,
     /// Closed roots the user hid from the History drawer (still closed).
     pub(crate) hidden_history_paths: Vec<PathBuf>,
+    /// Pinned agent conversations, newest first: also in the Pinned drawer.
+    pub(crate) pinned_conversations: Vec<persist::PinnedConversation>,
     /// Old agent conversations offered under the drawers' rows (this fork).
     pub(crate) ws_conversations: ws_drawers::WsConversations,
     pub theme: Theme,
@@ -2945,9 +2947,10 @@ pub struct App {
     pub session_menu: Option<SessionMenu>,
     /// A stopped named session awaiting explicit delete confirmation.
     pub session_delete_confirm: Option<String>,
-    /// Live agents pinned to the top of the AGENTS list (right-click → Pin).
-    /// Per-session: pane ids are reallocated each run, so this is not persisted;
-    /// pruned when a pane closes.
+    /// Live agents pinned to the top of the AGENTS list (right-click → Pin)
+    /// whose conversation is not known yet. Once it is, the pin moves to
+    /// `pinned_conversations`, which outlives the pane; pane ids are reallocated
+    /// each run, so this is not persisted. Read through [`Self::agent_pinned`].
     pub pinned_agents: std::collections::HashSet<PaneId>,
     pub ws_rename: Option<WsRename>,
     /// The pane-rename modal (`Some` ⇒ open, captures input).
@@ -3803,6 +3806,7 @@ impl App {
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
             hidden_history_paths: Vec::new(),
+            pinned_conversations: Vec::new(),
             ws_conversations: Default::default(),
             theme,
             pane_appearance,
@@ -4675,6 +4679,7 @@ impl App {
             .collect();
         let pinned_closed_workspaces = snap.pinned_closed_workspaces;
         let hidden_history_paths = snap.hidden_history_paths;
+        let pinned_conversations = snap.pinned_conversations;
         let backend_server_generation = crate::terminal::backend::random_id().ok()?;
         let backend_terminal_index = panes
             .iter()
@@ -4731,6 +4736,7 @@ impl App {
             closed_workspace_paths,
             pinned_closed_workspaces,
             hidden_history_paths,
+            pinned_conversations,
             ws_conversations: Default::default(),
             theme,
             pane_appearance,
@@ -5484,8 +5490,8 @@ impl App {
                 }
             }
         }
-        if !self.pinned_agents.is_empty() {
-            live.sort_by_key(|pane| !self.pinned_agents.contains(pane));
+        if self.has_agent_pins() {
+            live.sort_by_key(|pane| !self.agent_pinned(*pane));
         }
 
         let mut rows: Vec<AgentDockTarget> = live.into_iter().map(AgentDockTarget::Live).collect();
@@ -8107,9 +8113,17 @@ impl App {
     pub fn agent_menu_items(&self, target: AgentTarget) -> Vec<AgentMenuItem> {
         let mut items = AgentMenu::items_for(target.clone());
         // A live agent can be pinned to the top of the AGENTS list, below its
-        // Rename/Close actions (per-session, since pane ids are reallocated).
-        if let AgentTarget::Live(id) = target {
-            items.push(if self.pinned_agents.contains(&id) {
+        // Rename/Close actions, and so can a conversation nobody is running.
+        let pinned = match target {
+            AgentTarget::Live(id) => Some(self.agent_pinned(id)),
+            AgentTarget::Session(i) => self
+                .resumable
+                .get(i)
+                .map(|s| self.conversation_pinned(&s.session_id)),
+            AgentTarget::Automation(_) => None,
+        };
+        if let Some(pinned) = pinned {
+            items.push(if pinned {
                 AgentMenuItem::Unpin
             } else {
                 AgentMenuItem::Pin
@@ -9630,16 +9644,19 @@ impl App {
             }
             (AgentMenuItem::RenamePane, AgentTarget::Live(id)) => self.open_pane_rename(id),
             (AgentMenuItem::RenamePane, AgentTarget::Session(_) | AgentTarget::Automation(_)) => {}
-            (AgentMenuItem::Pin, AgentTarget::Live(id)) => {
-                self.pinned_agents.insert(id);
+            (AgentMenuItem::Pin, AgentTarget::Live(id)) => self.pin_agent(id),
+            (AgentMenuItem::Unpin, AgentTarget::Live(id)) => self.unpin_agent(id),
+            (AgentMenuItem::Pin, AgentTarget::Session(i)) => {
+                if let Some(s) = self.resumable.get(i).cloned() {
+                    self.pin_conversation(&s);
+                }
             }
-            (AgentMenuItem::Unpin, AgentTarget::Live(id)) => {
-                self.pinned_agents.remove(&id);
+            (AgentMenuItem::Unpin, AgentTarget::Session(i)) => {
+                if let Some(s) = self.resumable.get(i).cloned() {
+                    self.unpin_conversation(&s.session_id);
+                }
             }
-            (
-                AgentMenuItem::Pin | AgentMenuItem::Unpin,
-                AgentTarget::Session(_) | AgentTarget::Automation(_),
-            ) => {}
+            (AgentMenuItem::Pin | AgentMenuItem::Unpin, AgentTarget::Automation(_)) => {}
             (AgentMenuItem::Resume, AgentTarget::Live(_) | AgentTarget::Automation(_)) => {}
             (AgentMenuItem::Module(i), AgentTarget::Live(id)) => {
                 if let Some(a) = actions.get(i).cloned() {
@@ -10528,6 +10545,7 @@ impl App {
             .filter_map(|(id, s)| Some((s.agent_session.as_ref()?.session_id.clone(), *id)))
             .filter_map(|(sid, id)| Some((sid, self.pane_title(id)?)))
             .collect();
+        self.keep_agent_pins(&seen);
         self.session_titles.extend(seen);
     }
 
@@ -11831,7 +11849,7 @@ fn linked_worktree_branch(
         .ok_or_else(|| "worktree removal target is not a linked worktree".into())
 }
 
-fn ws_name(cwd: &std::path::Path) -> String {
+pub(crate) fn ws_name(cwd: &std::path::Path) -> String {
     cwd.file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace")
@@ -18077,7 +18095,7 @@ fi
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut app = App::new(80, 24, tx).unwrap();
         let id = app.layout().focus;
-        // A live agent's menu offers Pin (below Rename/Close); a session cannot pin.
+        // A live agent's menu offers Pin (below Rename/Close); a row that is gone does not.
         assert!(app
             .agent_menu_items(AgentTarget::Live(id))
             .contains(&AgentMenuItem::Pin));
@@ -18096,6 +18114,23 @@ fi
         app.open_agent_menu(AgentTarget::Live(id), 0, 0);
         app.agent_menu_action(AgentMenuItem::Unpin);
         assert!(!app.pinned_agents.contains(&id), "unpinned");
+
+        // A conversation of the history can be pinned too.
+        app.resumable = vec![crate::agent::SessionInfo {
+            agent: "claude".into(),
+            session_id: "one".into(),
+            cwd: "/tmp".into(),
+            updated: std::time::SystemTime::now(),
+        }];
+        app.open_agent_menu(AgentTarget::Session(0), 0, 0);
+        app.agent_menu_action(AgentMenuItem::Pin);
+        assert!(app.conversation_pinned("one"));
+        app.open_agent_menu(AgentTarget::Session(0), 0, 0);
+        assert!(app
+            .agent_menu_items(AgentTarget::Session(0))
+            .contains(&AgentMenuItem::Unpin));
+        app.agent_menu_action(AgentMenuItem::Unpin);
+        assert!(!app.conversation_pinned("one"));
     }
 
     /// The flags an agent pane was launched with (docs/62) are pulled from the
@@ -22528,13 +22563,14 @@ fi
         let items = &app.agent_menu.as_ref().unwrap().items;
         assert_eq!(
             items.len(),
-            5,
-            "session menu has Resume + Close + path + divider + workspace scope"
+            6,
+            "session menu has Resume + Close + pin + path + divider + workspace scope"
         );
         assert_eq!(items[0].0, AgentMenuItem::Resume);
-        assert_eq!(items[2].0, AgentMenuItem::TogglePath);
-        assert_eq!(items[3].0, AgentMenuItem::Divider);
-        assert_eq!(items[4].0, AgentMenuItem::ToggleWorkspaceScope);
+        assert_eq!(items[2].0, AgentMenuItem::Pin);
+        assert_eq!(items[3].0, AgentMenuItem::TogglePath);
+        assert_eq!(items[4].0, AgentMenuItem::Divider);
+        assert_eq!(items[5].0, AgentMenuItem::ToggleWorkspaceScope);
         let rendered = |term: &Terminal<TestBackend>| {
             term.backend()
                 .buffer()
@@ -22547,7 +22583,7 @@ fi
 
         // The scope row describes the action that will be taken. Clicking it
         // persists the choice; reopening any AGENTS row offers the inverse.
-        let scope = items[4].1;
+        let scope = items[5].1;
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: scope.x + 1,

@@ -441,6 +441,9 @@ impl App {
         for pane in pinned {
             mix(&mut hash, &pane.to_ne_bytes());
         }
+        for pinned in &self.pinned_conversations {
+            mix_str(&mut hash, &pinned.session_id);
+        }
         let mut titles: Vec<_> = self.agent_title_panes.iter().collect();
         titles.sort_by_key(|(pane, _)| pane.0);
         for (pane, title) in titles {
