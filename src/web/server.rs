@@ -8,7 +8,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{OriginalUri, Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    SEC_WEBSOCKET_PROTOCOL, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -26,10 +26,13 @@ use super::auth::{BrowserAuthority, BrowserDeviceStatus, LimitError};
 use super::uhp::{is_streaming, read_line, UhpAccess, UhpError};
 
 const MAX_CLIENTS: usize = 8;
-/// WebSockets still inside their bounded authentication window. They hold no
+/// WebSockets opening, before their credentials are checked. They hold no
 /// authority, but each one costs a task and a socket, so their number is capped
 /// separately from authenticated clients.
 const MAX_PENDING: usize = 16;
+/// How long a refused WebSocket may take to receive its error and close. A
+/// peer that never reads cannot keep its pending slot past this.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PAYLOAD: usize = 256 * 1024;
 const MAX_STREAMS: usize = 3;
 const OUTBOUND_FRAMES: usize = 128;
@@ -87,6 +90,8 @@ pub(super) struct BridgeState {
     devices: broadcast::Sender<Value>,
     connected: Arc<std::sync::atomic::AtomicUsize>,
     pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// The pending clients that authenticate with a first frame.
+    legacy: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Releases a ticket's live-connection count when its WebSocket ends, so the
@@ -164,6 +169,7 @@ impl BridgeState {
             devices,
             connected: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             pending: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            legacy: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -260,7 +266,7 @@ async fn require_known_host(
          luvus web, or restart it with the address in --public-url or --origin.\n",
     )
         .into_response();
-    set_security_headers(response.headers_mut());
+    set_security_headers(response.headers_mut(), "'none'");
     response
 }
 
@@ -274,7 +280,11 @@ async fn health() -> impl IntoResponse {
     )
 }
 
-async fn asset(method: Method, OriginalUri(uri): OriginalUri) -> Response {
+async fn asset(
+    State(state): State<BridgeState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
     if !matches!(method, Method::GET | Method::HEAD) {
         return (StatusCode::METHOD_NOT_ALLOWED, "Method not allowed").into_response();
     }
@@ -298,8 +308,41 @@ async fn asset(method: Method, OriginalUri(uri): OriginalUri) -> Response {
             "no-store"
         }),
     );
-    set_security_headers(headers);
+    set_security_headers(headers, &connect_sources(&state));
     response
+}
+
+/// Where the page may open connections: this bridge, by each address it
+/// answers to. Browsers before CSP Level 3 do not match a WebSocket URL to
+/// `'self'`, so each address is also listed with `ws:` and `wss:`. An injected
+/// script, should one ever run, cannot send what it reads to another site.
+fn connect_sources(state: &BridgeState) -> String {
+    let hosts = state.hosts.lock().expect("web hosts poisoned").clone();
+    let origins = state.origins.lock().expect("web origins poisoned").clone();
+    let authorities = hosts.iter().map(String::as_str).chain(
+        origins
+            .iter()
+            .filter_map(|origin| origin.split_once("://").map(|(_, authority)| authority)),
+    );
+    let mut sources = vec!["'self'".to_string()];
+    for authority in authorities {
+        let authority = canonical_host(authority);
+        // Host names and ports only; anything else could break the policy.
+        if authority.is_empty()
+            || !authority
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':'))
+        {
+            continue;
+        }
+        for scheme in ["ws", "wss"] {
+            let source = format!("{scheme}://{authority}");
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    sources.join(" ")
 }
 
 async fn websocket(
@@ -319,71 +362,174 @@ async fn websocket(
         .and_then(|value| value.to_str().ok())
         .and_then(normalize_origin)
         .unwrap_or_default();
-    // Held through the authentication window and released once the socket
-    // either authenticates or is closed, so unauthenticated sockets cannot
-    // pile up without bound.
+    let offered = offered_credentials(&headers);
+    // Held only while the socket opens and its credentials are checked, so
+    // upgrades in flight cannot pile up without bound.
     let Some(pending) = ConnectionGuard::acquire(&state.pending, MAX_PENDING) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     upgrade
+        .protocols([BRIDGE_PROTOCOL])
         .max_message_size(MAX_PAYLOAD)
         .max_frame_size(MAX_PAYLOAD)
         .on_upgrade(move |socket| async move {
-            client(socket, state, pending, origin).await;
+            client(socket, state, pending, offered, origin).await;
         })
 }
 
-async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard, origin: String) {
-    let (mut sink, mut source) = socket.split();
-    let authenticated = tokio::time::timeout(Duration::from_secs(5), source.next()).await;
-    let Some(Ok(Message::Text(text))) = authenticated.ok().flatten() else {
-        let _ = sink.send(Message::Close(None)).await;
-        return;
+/// The browser bridge's WebSocket subprotocol. A page's WebSocket cannot send
+/// headers, so it offers its credentials as two more subprotocols,
+/// `luvus.ticket.<ticket>` and `luvus.code.<pairing code>`, and the bridge
+/// selects only this one. Checking them as the socket opens means a socket
+/// that cannot authenticate is closed at once. Before, it could hold one of
+/// the few pending slots for the whole authentication window, so anyone who
+/// reached a tunnel address could keep real browsers out.
+const BRIDGE_PROTOCOL: &str = "luvus.web";
+const TICKET_PROTOCOL: &str = "luvus.ticket.";
+const CODE_PROTOCOL: &str = "luvus.code.";
+
+/// The credentials a browser offered in its upgrade request.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct OfferedCredentials {
+    /// The page speaks [`BRIDGE_PROTOCOL`]. A page loaded from an older bridge
+    /// does not, and must reload.
+    current: bool,
+    /// No credential was repeated or malformed.
+    well_formed: bool,
+    ticket: Option<String>,
+    code: Option<String>,
+}
+
+fn offered_credentials(headers: &HeaderMap) -> OfferedCredentials {
+    let mut offered = OfferedCredentials {
+        well_formed: true,
+        ..OfferedCredentials::default()
     };
-    let Ok(frame) = parse_object(text.as_str()) else {
-        let _ = sink.send(Message::Close(None)).await;
-        return;
-    };
-    if frame.get("type").and_then(Value::as_str) != Some("authenticate") {
-        let _ = sink.send(Message::Close(None)).await;
-        return;
+    for value in headers.get_all(SEC_WEBSOCKET_PROTOCOL) {
+        let Ok(value) = value.to_str() else {
+            offered.well_formed = false;
+            continue;
+        };
+        for protocol in value.split(',').map(str::trim) {
+            if protocol == BRIDGE_PROTOCOL {
+                offered.current = true;
+            } else if let Some(ticket) = protocol.strip_prefix(TICKET_PROTOCOL) {
+                offered.well_formed &= offered.ticket.is_none() && credential_token(ticket);
+                offered.ticket = Some(ticket.to_string());
+            } else if let Some(code) = protocol.strip_prefix(CODE_PROTOCOL) {
+                offered.well_formed &= offered.code.is_none() && credential_token(code);
+                offered.code = Some(code.to_string());
+            }
+        }
     }
+    offered
+}
+
+/// Sends one error frame and a close, within [`REFUSAL_TIMEOUT`].
+async fn refuse(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: &str,
+    message: &str,
+) {
+    let refusal = async {
+        let frame = json!({"type": "error", "code": code, "message": message});
+        let _ = sink.send(text_message(frame)).await;
+        let _ = sink.send(Message::Close(None)).await;
+    };
+    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, refusal).await;
+}
+
+/// Tickets and pairing codes are base64url tokens.
+fn credential_token(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// How long a client from before [`BRIDGE_PROTOCOL`] has to authenticate.
+const LEGACY_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Those clients hold their pending slot while the bridge waits for them, so
+/// they get only a few of [`MAX_PENDING`] and cannot keep current ones out.
+const MAX_LEGACY_PENDING: usize = 4;
+
+/// The credentials a client from before [`BRIDGE_PROTOCOL`] sends as its first
+/// frame. This fork still accepts them, because its Android app does that.
+async fn legacy_credentials(
+    source: &mut futures_util::stream::SplitStream<WebSocket>,
+) -> Option<OfferedCredentials> {
+    let first = tokio::time::timeout(LEGACY_AUTH_TIMEOUT, source.next()).await;
+    let Message::Text(text) = first.ok()??.ok()? else {
+        return None;
+    };
+    let frame = parse_object(text.as_str()).ok()?;
+    if frame.get("type").and_then(Value::as_str) != Some("authenticate") {
+        return None;
+    }
+    let field = |name| frame.get(name).and_then(Value::as_str).map(str::to_string);
+    let (ticket, code) = (field("ticket"), field("code"));
+    Some(OfferedCredentials {
+        current: false,
+        well_formed: ticket
+            .iter()
+            .chain(&code)
+            .all(|value| credential_token(value)),
+        ticket,
+        code,
+    })
+}
+
+async fn client(
+    socket: WebSocket,
+    state: BridgeState,
+    pending: ConnectionGuard,
+    offered: OfferedCredentials,
+    origin: String,
+) {
+    let (mut sink, mut source) = socket.split();
+    let offered = if offered.current {
+        offered
+    } else {
+        let Some(_waiting) = ConnectionGuard::acquire(&state.legacy, MAX_LEGACY_PENDING) else {
+            refuse(&mut sink, "unavailable", "Too many clients are connecting").await;
+            return;
+        };
+        let Some(offered) = legacy_credentials(&mut source).await else {
+            refuse(
+                &mut sink,
+                "forbidden",
+                "Reload this page to finish updating Luvus Web",
+            )
+            .await;
+            return;
+        };
+        offered
+    };
     let (authentication, remembered) = {
         let mut authority = state.authority.lock().expect("browser authority poisoned");
-        let authentication = authority.authenticate(
-            frame.get("code").and_then(Value::as_str),
-            frame.get("ticket").and_then(Value::as_str),
-            &origin,
-        );
-        (authentication, authority.remembers())
+        let authentication = offered.well_formed.then(|| {
+            authority.authenticate(offered.code.as_deref(), offered.ticket.as_deref(), &origin)
+        });
+        (authentication.flatten(), authority.remembers())
     };
     let Some(authentication) = authentication else {
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "forbidden",
-                "message": "Pairing or ticket was rejected",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(&mut sink, "forbidden", "Pairing or ticket was rejected").await;
         return;
     };
-    // Idle or rejected upgrades must never occupy the authenticated client
-    // budget. Their only lifetime is the bounded authentication timeout above.
+    // Rejected upgrades never occupy the authenticated client budget, and are
+    // closed within `REFUSAL_TIMEOUT`.
     let Some(_connection) = ConnectionGuard::acquire(&state.connected, MAX_CLIENTS) else {
         state
             .authority
             .lock()
             .expect("browser authority poisoned")
             .rollback(authentication);
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "connection_limit",
-                "message": "Authenticated browser capacity is full",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(
+            &mut sink,
+            "connection_limit",
+            "Authenticated browser capacity is full",
+        )
+        .await;
         return;
     };
     // Authenticated: this socket now counts against the client budget instead.
@@ -392,14 +538,7 @@ async fn client(socket: WebSocket, state: BridgeState, pending: ConnectionGuard,
     // proof and sending ready cannot be missed by an otherwise idle tab.
     let mut devices = state.devices.subscribe();
     let Some(_live) = LiveTicket::open(&state.authority, authentication.ticket_digest) else {
-        let _ = sink
-            .send(text_message(json!({
-                "type": "error",
-                "code": "forbidden",
-                "message": "Pairing or ticket was rejected",
-            })))
-            .await;
-        let _ = sink.send(Message::Close(None)).await;
+        refuse(&mut sink, "forbidden", "Pairing or ticket was rejected").await;
         return;
     };
     let authority = state.uhp.authority();
@@ -744,6 +883,20 @@ fn device_request(
                             "Public URL must be an HTTPS origin without a path",
                         );
                     };
+                    // Only an address this bridge already answers to. Any
+                    // other could not reach it, and would hand the next
+                    // device's pairing code to whoever runs that site.
+                    let answered = url.split_once("://").is_some_and(|(_, authority)| {
+                        host_allowed(authority, &state.hosts.lock().expect("web hosts poisoned"))
+                    });
+                    if !answered {
+                        return response_error(
+                            outgoing,
+                            id,
+                            "forbidden",
+                            "Use an address this bridge answers to. Paste a new tunnel address into the terminal running luvus web first",
+                        );
+                    }
                     Some(url)
                 }
                 _ => {
@@ -1212,8 +1365,14 @@ pub(super) fn normalize_public_origin(value: &str) -> Option<String> {
     normalize_origin(value).filter(|origin| origin.starts_with("https://"))
 }
 
-fn set_security_headers(headers: &mut HeaderMap) {
-    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+fn set_security_headers(headers: &mut HeaderMap, connect_sources: &str) {
+    let policy = format!(
+        "default-src 'self'; connect-src {connect_sources}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    );
+    // Never without a policy: fall back to the strictest one.
+    let policy = HeaderValue::from_str(&policy)
+        .unwrap_or_else(|_| HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"));
+    headers.insert(CONTENT_SECURITY_POLICY, policy);
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -1333,6 +1492,108 @@ mod tests {
     }
 
     #[test]
+    fn credentials_come_from_the_upgrade_subprotocols() {
+        let offered = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            offered_credentials(&headers)
+        };
+
+        let both = offered(&["luvus.web, luvus.ticket.T-1_x", "luvus.code.C0de"]);
+        assert!(both.current && both.well_formed);
+        assert_eq!(both.ticket.as_deref(), Some("T-1_x"));
+        assert_eq!(both.code.as_deref(), Some("C0de"));
+
+        let old_page = offered(&[]);
+        assert!(
+            !old_page.current,
+            "a page from an older bridge offers nothing"
+        );
+        assert_eq!((old_page.ticket, old_page.code), (None, None));
+
+        assert!(!offered(&["luvus.web, luvus.ticket.a, luvus.ticket.b"]).well_formed);
+        assert!(
+            !offered(&["luvus.web, luvus.code."]).well_formed,
+            "empty code"
+        );
+        assert!(
+            !offered(&["luvus.web, luvus.code.a=b"]).well_formed,
+            "not base64url"
+        );
+        let long = format!("luvus.web, luvus.ticket.{}", "a".repeat(129));
+        assert!(!offered(&[&long]).well_formed);
+        assert!(
+            offered(&["luvus.web"]).well_formed,
+            "no credential is rejected later"
+        );
+    }
+
+    /// This fork's Android app has authenticated with its first frame since
+    /// before the subprotocols, and must keep connecting.
+    #[tokio::test]
+    async fn a_client_without_subprotocols_authenticates_with_its_first_frame() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (authority, initial) = BrowserAuthority::new(None, 1, None).unwrap();
+        let code = initial.unwrap().code;
+        let state = BridgeState::new(
+            authority,
+            Arc::new(UhpAccess::connected_to(1, &[])),
+            Vec::new(),
+            allowed_hosts(port, None, &[]),
+            None,
+        );
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let answer = |frame: Value| async move {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let upgrade = format!(
+                "GET /bridge HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            );
+            stream.write_all(upgrade.as_bytes()).await.unwrap();
+            // One masked text frame; a zero mask leaves the text as it is.
+            let text = frame.to_string();
+            assert!(text.len() < 126);
+            let mut bytes = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+            bytes.extend_from_slice(text.as_bytes());
+            stream.write_all(&bytes).await.unwrap();
+            let mut received = Vec::new();
+            let read = async {
+                while !String::from_utf8_lossy(&received).contains("\"type\":") {
+                    if stream.read_buf(&mut received).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), read)
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&received).into_owned()
+        };
+
+        let refused = answer(json!({"type": "hello"})).await;
+        assert!(refused.contains("forbidden"), "{refused}");
+        let refused = answer(json!({"type": "authenticate", "code": "wrong"})).await;
+        assert!(refused.contains("forbidden"), "{refused}");
+        let paired = answer(json!({"type": "authenticate", "code": code})).await;
+        assert!(paired.contains("\"type\":\"ready\""), "{paired}");
+        assert!(paired.contains("\"ticket\":"), "{paired}");
+    }
+
+    #[test]
     fn loopback_on_a_default_port_is_answered() {
         for port in [80, 443] {
             let hosts = allowed_hosts(port, None, &[]);
@@ -1398,6 +1659,7 @@ mod tests {
             for generation in ["before", "after"] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
+                crate::web::uhp::tests::prove_identity(&mut stream).await;
                 let line = read_line(&mut stream, MAX_UPSTREAM_LINE).await.unwrap();
                 let asked: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(asked["method"], "uhp.capabilities");
@@ -1434,6 +1696,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_browser_can_point_pairing_links_only_at_answered_addresses() {
+        let state = BridgeState::new(
+            BrowserAuthority::new(None, 2, None).unwrap().0,
+            Arc::new(UhpAccess::connected_to(1, &[])),
+            Vec::new(),
+            allowed_hosts(4174, Some("https://phone.example"), &[]),
+            None,
+        );
+        let (reliable, mut received) = mpsc::channel(4);
+        let outbound = Outbound {
+            reliable,
+            terminal_frames: Arc::new(Mutex::new(HashMap::new())),
+            terminal_ready: Arc::new(Notify::new()),
+        };
+        let set = |url: &str| {
+            let mut params = Map::new();
+            params.insert("url".into(), Value::String(url.into()));
+            device_request(
+                &state,
+                &outbound,
+                &[0; 32],
+                "set",
+                "web.devices.set_public_url",
+                params,
+            )
+        };
+
+        let _ = set("https://evil.example");
+        let refused = received.try_recv().unwrap();
+        assert_eq!(refused["error"]["code"], "forbidden");
+        assert_eq!(*state.public_url.lock().unwrap(), None);
+
+        let _ = set("https://phone.example");
+        let accepted = received.try_recv().unwrap();
+        assert_eq!(accepted["result"]["public_url"], "https://phone.example");
+        let _ = set("https://phone.example:443");
+        let default_port = received.try_recv().unwrap();
+        assert!(default_port.get("error").is_none(), "{default_port}");
+    }
+
+    #[test]
+    fn the_page_may_connect_only_to_this_bridge() {
+        let state = BridgeState::new(
+            BrowserAuthority::new(None, 2, None).unwrap().0,
+            Arc::new(UhpAccess::connected_to(1, &[])),
+            vec!["https://abc.ngrok-free.app".to_string()],
+            allowed_hosts(4174, None, &[]),
+            None,
+        );
+        state
+            .hosts
+            .lock()
+            .unwrap()
+            .push("bad host;script-src *".to_string());
+        assert_eq!(
+            connect_sources(&state),
+            "'self' ws://127.0.0.1:4174 wss://127.0.0.1:4174 ws://localhost:4174 \
+             wss://localhost:4174 ws://abc.ngrok-free.app wss://abc.ngrok-free.app"
+        );
+        let mut headers = HeaderMap::new();
+        set_security_headers(&mut headers, &connect_sources(&state));
+        let policy = headers[CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(policy.contains("connect-src 'self' ws://127.0.0.1:4174 "));
+        assert!(!policy.contains(" ws: "), "never any WebSocket address");
+    }
     #[test]
     fn terminal_frames_are_latest_wins_per_stream() {
         let (reliable, _receiver) = mpsc::channel(1);

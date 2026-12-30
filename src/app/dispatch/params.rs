@@ -43,19 +43,19 @@ pub(in crate::app::dispatch) fn pane_move_error(err: PaneMoveError) -> (String, 
         PaneMoveError::PaneNotFound => "pane not found",
         PaneMoveError::SourceNotPaneTab => "source pane is not in a normal pane tab",
         PaneMoveError::TargetOutOfRange => "destination tab is out of range",
-        PaneMoveError::WorkspaceOutOfRange => "destination workspace is out of range",
         PaneMoveError::SameTab => "source and destination tabs must differ",
         PaneMoveError::TargetNotPaneTab => "destination must be a normal pane tab",
         PaneMoveError::NoChange => "moving the only pane to a new tab would not change the layout",
         PaneMoveError::TargetPaneNotFound => {
-            "target_pane must be another pane in a normal pane tab of the same workspace"
+            "target_pane must be another pane in a normal pane tab"
         }
         PaneMoveError::SamePane => "a pane cannot be moved next to itself",
+        PaneMoveError::WorkspaceNotFound => "destination workspace not found",
+        PaneMoveError::WorkspaceDeleting => "destination workspace is being deleted",
     };
-    let code = if err == PaneMoveError::PaneNotFound {
-        "not_found"
-    } else {
-        "invalid_request"
+    let code = match err {
+        PaneMoveError::PaneNotFound | PaneMoveError::WorkspaceNotFound => "not_found",
+        _ => "invalid_request",
     };
     (code.to_string(), message.to_string())
 }
