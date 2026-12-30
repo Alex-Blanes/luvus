@@ -96,31 +96,37 @@ pub(in crate::agent) fn conversations(
     cwd: &Path,
     limit: usize,
 ) -> Vec<(SessionInfo, Option<String>)> {
-    // Claude names the folder after its resolved cwd, while a workspace may be
-    // open through a symlink. Windows is left as is: `canonicalize` would turn
-    // the path into its `\\?\` form.
+    newest_jsonls(&resolved_project_dir(base, cwd), usize::MAX)
+        .into_iter()
+        .filter(|(_, _, id)| !id.starts_with("agent-"))
+        // shortcut: a folder whose newest transcripts are nearly all empty shows
+        // fewer than `limit`, raise this if that ever happens for real.
+        .take(limit * 4)
+        .filter_map(|(updated, path, id)| {
+            let title = transcript_title(&path)?;
+            let session = SessionInfo {
+                agent: "claude".to_string(),
+                session_id: id,
+                cwd: cwd.to_path_buf(),
+                updated,
+            };
+            Some((session, title))
+        })
+        .take(limit)
+        .collect()
+}
+
+/// The title of one conversation started in `cwd` (this fork).
+pub(in crate::agent) fn title(base: &Path, cwd: &Path, session_id: &str) -> Option<String> {
+    transcript_title(&resolved_project_dir(base, cwd).join(format!("{session_id}.jsonl")))?
+}
+
+/// Claude names the folder after its resolved cwd, while a workspace may be
+/// open through a symlink. Windows is left as is: `canonicalize` would turn
+/// the path into its `\\?\` form.
+fn resolved_project_dir(base: &Path, cwd: &Path) -> PathBuf {
     let real = (!cfg!(windows)).then(|| cwd.canonicalize().ok()).flatten();
-    newest_jsonls(
-        &project_dir(base, real.as_deref().unwrap_or(cwd)),
-        usize::MAX,
-    )
-    .into_iter()
-    .filter(|(_, _, id)| !id.starts_with("agent-"))
-    // shortcut: a folder whose newest transcripts are nearly all empty shows
-    // fewer than `limit`, raise this if that ever happens for real.
-    .take(limit * 4)
-    .filter_map(|(updated, path, id)| {
-        let title = transcript_title(&path)?;
-        let session = SessionInfo {
-            agent: "claude".to_string(),
-            session_id: id,
-            cwd: cwd.to_path_buf(),
-            updated,
-        };
-        Some((session, title))
-    })
-    .take(limit)
-    .collect()
+    project_dir(base, real.as_deref().unwrap_or(cwd))
 }
 
 /// A transcript's name: the one the user gave it, else Claude's own, else its

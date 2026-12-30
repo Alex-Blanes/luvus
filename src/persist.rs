@@ -37,6 +37,21 @@ pub struct SessionSnapshot {
     /// `closed_workspace_paths`, so attach still won't reopen them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_history_paths: Vec<PathBuf>,
+    /// Agent conversations the user pinned, newest first (this fork). They stay
+    /// in the Pinned drawer whether or not a pane is running them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_conversations: Vec<PinnedConversation>,
+}
+
+/// A pinned agent conversation: what resumes it, and what it is called.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PinnedConversation {
+    pub agent: String,
+    pub session_id: String,
+    pub cwd: PathBuf,
+    /// The last title seen for it; empty when none was.
+    #[serde(default)]
+    pub title: String,
 }
 
 /// A closed workspace kept in the Pinned drawer: its label and its folder.
@@ -1379,6 +1394,7 @@ fn snapshot_layout(app: &App) -> SessionSnapshot {
         closed_workspace_paths,
         pinned_closed_workspaces,
         hidden_history_paths: app.hidden_history_paths.clone(),
+        pinned_conversations: app.pinned_conversations.clone(),
     }
 }
 
@@ -1605,6 +1621,7 @@ mod workspace_dedupe_tests {
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
             hidden_history_paths: Vec::new(),
+            pinned_conversations: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);
@@ -1623,6 +1640,7 @@ mod workspace_dedupe_tests {
             closed_workspace_paths: Vec::new(),
             pinned_closed_workspaces: Vec::new(),
             hidden_history_paths: Vec::new(),
+            pinned_conversations: Vec::new(),
         };
         merge_duplicate_workspaces(&mut snap);
         assert_eq!(snap.workspaces.len(), 2);

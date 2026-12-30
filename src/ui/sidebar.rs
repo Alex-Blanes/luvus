@@ -818,6 +818,8 @@ struct WsDrawerRow {
     conversations: Vec<crate::agent::SessionInfo>,
     /// Whether its conversations are listed; never with none to list.
     unfolded: bool,
+    /// The agent and session id, when the row is a pinned conversation.
+    pinned: Option<(String, String)>,
 }
 
 impl WsDrawerRow {
@@ -849,12 +851,33 @@ fn ws_drawers(app: &App) -> WsDrawers {
                         name,
                         cwd,
                         conversations,
+                        pinned: None,
                     }
                 })
+                .chain(pinned_conversation_rows(app, d))
                 .collect();
             (!rows.is_empty()).then(|| (d, rows, !app.ws_drawer_folded(d)))
         })
         .collect()
+}
+
+/// The pinned conversations, under the Pinned drawer's workspaces.
+fn pinned_conversation_rows(app: &App, drawer: WsDrawer) -> impl Iterator<Item = WsDrawerRow> + '_ {
+    let pinned: &[_] = match drawer {
+        WsDrawer::Pinned => &app.pinned_conversations,
+        WsDrawer::History => &[],
+    };
+    pinned.iter().map(|p| WsDrawerRow {
+        name: if p.title.is_empty() {
+            format!("{} · {}", p.agent, crate::app::ws_name(&p.cwd))
+        } else {
+            p.title.clone()
+        },
+        cwd: p.cwd.clone(),
+        conversations: Vec::new(),
+        unfolded: false,
+        pinned: Some((p.agent.clone(), p.session_id.clone())),
+    })
 }
 
 fn ws_drawer_rows_needed(drawers: &WsDrawers, stride: u16) -> u16 {
@@ -930,7 +953,13 @@ fn draw_ws_drawers(
                 cwd,
                 conversations,
                 unfolded,
+                pinned,
             } = row;
+            let mut path = short_path(&cwd, u16::MAX);
+            if let Some((agent, _)) = &pinned {
+                // Last, where cutting the path to the sidebar keeps it.
+                path = format!("{path} · {agent}");
+            }
             if y.saturating_add(stride) > bottom {
                 return;
             }
@@ -942,7 +971,7 @@ fn draw_ws_drawers(
                 super::workspace_row::WorkspaceRow {
                     name: &name,
                     branch: None,
-                    path: &short_path(&cwd, u16::MAX),
+                    path: &path,
                     dot: if unfolded {
                         "▾"
                     } else if !conversations.is_empty() {
@@ -975,15 +1004,19 @@ fn draw_ws_drawers(
                     Rect::new(area.x, y, 4.min(text_w), stride),
                 ));
             }
-            app.ws_drawer_rects.push((
-                WsDrawerHit::Open(cwd.clone()),
-                Rect::new(area.x, y, text_w, stride),
-            ));
-            let mut buttons = vec![(
-                area.right().saturating_sub(3),
-                "×",
-                WsDrawerHit::Remove(drawer, cwd.clone()),
-            )];
+            let (open, remove) = match pinned {
+                Some((_, id)) => (
+                    WsDrawerHit::OpenConversation(id.clone()),
+                    WsDrawerHit::UnpinConversation(id),
+                ),
+                None => (
+                    WsDrawerHit::Open(cwd.clone()),
+                    WsDrawerHit::Remove(drawer, cwd.clone()),
+                ),
+            };
+            app.ws_drawer_rects
+                .push((open, Rect::new(area.x, y, text_w, stride)));
+            let mut buttons = vec![(area.right().saturating_sub(3), "×", remove)];
             if drawer == WsDrawer::History {
                 buttons.push((
                     area.right().saturating_sub(4),
@@ -1007,10 +1040,24 @@ fn draw_ws_drawers(
                 if y.saturating_add(stride) > bottom {
                     return;
                 }
-                let lines = ws_conversation_lines(app, &s, cw.saturating_sub(2), stride, t);
+                let text_w = cw.saturating_sub(2);
+                let lines = ws_conversation_lines(app, &s, text_w, stride, t);
                 for (i, line) in (0..stride).zip(&lines) {
-                    f.buffer_mut()
-                        .set_line(cx + 2, y + i, line, cw.saturating_sub(2));
+                    f.buffer_mut().set_line(cx + 2, y + i, line, text_w);
+                }
+                let (glyph, pin) = if app.conversation_pinned(&s.session_id) {
+                    ("★", WsDrawerHit::UnpinConversation(s.session_id.clone()))
+                } else {
+                    let id = s.session_id.clone();
+                    ("☆", WsDrawerHit::PinConversation(cwd.clone(), id))
+                };
+                // On the last line, so a title above it keeps the whole width.
+                let (x, pin_y) = (area.right().saturating_sub(3), y + stride - 1);
+                if x > cx + 2 {
+                    f.buffer_mut()[(x, pin_y)]
+                        .set_symbol(glyph)
+                        .set_style(Style::new().fg(t.overlay1).bg(t.base));
+                    app.ws_drawer_rects.push((pin, Rect::new(x, pin_y, 1, 1)));
                 }
                 app.ws_drawer_rects.push((
                     WsDrawerHit::Resume(cwd.clone(), s.session_id),
@@ -1023,7 +1070,8 @@ fn draw_ws_drawers(
 }
 
 /// One conversation under a drawer row: `claude · "title"   when` on one line,
-/// or the title over `claude · when` where rows take two (Show Paths).
+/// or the title over `claude · when` where rows take two (Show Paths). The last
+/// line leaves room for the pin.
 fn ws_conversation_lines(
     app: &App,
     s: &crate::agent::SessionInfo,
@@ -1032,6 +1080,7 @@ fn ws_conversation_lines(
     t: &Theme,
 ) -> Vec<Line<'static>> {
     let width = usize::from(width);
+    let beside_pin = width.saturating_sub(3);
     let when = app.ws_conversation_when(s);
     let title = app.ws_conversation_title(s);
     let quoted = |title: &str, room: usize| {
@@ -1045,11 +1094,11 @@ fn ws_conversation_lines(
         };
         return vec![
             Line::from(Span::styled(first, main)),
-            Line::from(Span::styled(crate::ui::truncate(&second, width), dim)),
+            Line::from(Span::styled(crate::ui::truncate(&second, beside_pin), dim)),
         ];
     }
     let when_w = crate::ui::display_width(&when);
-    let room = width.saturating_sub(when_w + 2);
+    let room = beside_pin.saturating_sub(when_w + 2);
     let agent = title.map_or_else(|| s.agent.clone(), |_| format!("{} · ", s.agent));
     let title = title.map_or_else(String::new, |title| {
         quoted(title, room.saturating_sub(crate::ui::display_width(&agent)))
@@ -1058,7 +1107,7 @@ fn ws_conversation_lines(
     vec![Line::from(vec![
         Span::styled(agent, dim),
         Span::styled(title, main),
-        Span::raw(" ".repeat(width.saturating_sub(used + when_w))),
+        Span::raw(" ".repeat(beside_pin.saturating_sub(used + when_w))),
         Span::styled(when, dim),
     ])]
 }
@@ -1157,8 +1206,8 @@ fn draw_agents_dock(f: &mut RenderTarget, area: Rect, app: &mut App, t: &Theme) 
     // rest in workspace/tab order. Skipped entirely when nothing is pinned, which
     // is the common case: the sort itself is cheap, but it does a hash lookup per
     // comparison and this runs on every frame the dock is drawn.
-    if !app.pinned_agents.is_empty() {
-        live.sort_by_key(|(id, _)| !app.pinned_agents.contains(id));
+    if app.has_agent_pins() {
+        live.sort_by_key(|(id, _)| !app.agent_pinned(*id));
     }
     // Armed definitions appear in Active as lightweight placeholders. Their
     // hit target opens read-only automation detail rather than focusing a pane.
@@ -3003,6 +3052,26 @@ mod tests {
         assert!(has(&buf, "▾ Pinned  1"));
         click_on(&mut app, WsDrawerHit::Toggle(WsDrawer::History));
         assert!(has(&draw(&mut app), "· keeper"));
+
+        // ☆ on an old conversation pins it: Pinned shows its title and agent.
+        let session = crate::agent::SessionInfo {
+            agent: "claude".into(),
+            session_id: "one".into(),
+            cwd: "/tmp/keeper".into(),
+            updated: std::time::SystemTime::now(),
+        };
+        app.config.layout.workspace_paths = true;
+        let keeper = std::path::PathBuf::from("/tmp/keeper");
+        app.set_ws_conversations_for_test(&keeper, vec![(session, Some("fix it"))]);
+        app.click_ws_drawer(WsDrawerHit::Unfold(keeper.clone()));
+        draw(&mut app);
+        click_on(&mut app, WsDrawerHit::PinConversation(keeper, "one".into()));
+        let buf = draw(&mut app);
+        assert!(has(&buf, "▾ Pinned  2"));
+        assert!(has(&buf, "★ fix it"));
+        assert!(has(&buf, "keeper · claude"));
+        click_on(&mut app, WsDrawerHit::UnpinConversation("one".into()));
+        assert!(has(&draw(&mut app), "▾ Pinned  1"));
     }
 
     /// Dragging a list's bar while its query is being typed moves the selection
@@ -3128,7 +3197,7 @@ mod tests {
         let rows = draw(&mut app, 40);
         let at = row(&rows, "▾ with").unwrap();
         assert!(rows[at + 2].contains("    \"icono de la …\""), "{rows:#?}");
-        assert!(rows[at + 3].contains("    claude · Jan"));
+        assert!(rows[at + 3].contains("    claude · Ja… ☆"), "{rows:#?}");
 
         // On a short sidebar the rows above make room for the conversations.
         app.config.layout.workspace_paths = false;
