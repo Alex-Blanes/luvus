@@ -246,6 +246,77 @@ fn png_images_and_transparency_are_drawn() {
     }
 }
 
+// 16×12 PNGs written by other encoders. `RGB` and `RGBA16` use every filter.
+const RGB: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAIAAADkharWAAAA90lEQVR42p3PLW4CURSG4XeY/zu0II6pISQ1Y5oQTA2CGgxmNApxdINETqorUNUsgSWMPHIWUMESWEJvr23TTJo84pov574AU5jDAtbQwB4O0MIJznCBDnq4wg0ixA+i4UZ+gPiZf8RIgqRIhuRIgZSIQypkjNwh98gkpqZwo8LFQRKkQRbkQRGUXvJ9wX+MEcSQDKBMNZ2rW+hkrdLow15nB31stT7p01mXF33udNXry1U3N91GHH10Ntw/onf8XVk4F1TB+Gd0ChnkUED5G2Nqbm6ysNna6saWe1sdbNNac7Ld2fRir50de3u72vvNPiI+fXQ13Bcs5T1FVRdRRAAAAABJRU5ErkJggg==";
+const RGBA16: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMEAYAAAA7d+HCAAAA20lEQVR42uXSrQ3CcBDG4QOaQFCIDoBEkv8EjIBGkbw3ABLZERiBERgBeZIBEIxQvr8p4fo2bNCKvuaXnDrxiEDQRoae94O+942h94WR94mx94Gp946Z94bEe8XCe8HSe8bKe8Lae8TGe8DOu0fqTdEQxPkD8lsmZbcpEku+atqSMAhRSEJHun4ou9H/o6oGJUIlQiVCJUIlQiVCJUIlQiVCJUIlQiVCJUIlQiVCLRDOa49wUnuERoRGhEaERoRGhEaERoRGhEaERoRGhEaERoRGhEaEViDcVorwC0MR4+1Y+5G2AAAAAElFTkSuQmCC";
+const PALETTE: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMAgMAAAAWidUSAAAADFBMVEX/AAAA/wAAAP8JCAei0mLAAAAAA3RSTlP/gAB/bWh4AAAAGUlEQVR4nGOQBgKGHCBg2AgEDMeAgIFIMQCJVhfp3uzUnAAAAABJRU5ErkJggg==";
+const BITS: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMAQAAAABDnAAsAAAAEUlEQVR4nGMMZWAJZWDESwIATAgEG3jA5+sAAAAASUVORK5CYII=";
+const GRAY_ALPHA: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAQAAADB7vUKAAAAGElEQVR4nGNkYBDAC1kYRBjwglEF1FIAADD+AfqTDaQnAAAAAElFTkSuQmCC";
+
+fn decoded(png: &str) -> Vec<((u8, u8), [u8; 4])> {
+    let image = decode_png(&crate::integration::decode_base64(png).unwrap()).unwrap();
+    assert_eq!((image.width, image.height), (16, 12));
+    (0..12)
+        .flat_map(|y| (0..16).map(move |x| (x, y)))
+        .zip(image.pixels)
+        .collect()
+}
+
+#[test]
+fn every_kind_of_png_pixel_is_read() {
+    for ((x, y), pixel) in decoded(RGB) {
+        assert_eq!(pixel, [x * 16, y * 20, x * y, 255], "RGB {x},{y}");
+    }
+    for ((x, y), pixel) in decoded(RGBA16) {
+        assert_eq!(pixel, [x * 16, y * 20, 7, 255 - x], "RGBA16 {x},{y}");
+    }
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 128],
+        [0, 0, 255, 0],
+        [9, 8, 7, 255],
+    ];
+    for ((x, y), pixel) in decoded(PALETTE) {
+        assert_eq!(pixel, colors[usize::from((x + y) % 4)], "palette {x},{y}");
+    }
+    for ((x, y), pixel) in decoded(BITS) {
+        let gray = ((x ^ y) & 1) * 255;
+        assert_eq!(pixel, [gray, gray, gray, 255], "one bit {x},{y}");
+    }
+    for ((x, y), pixel) in decoded(GRAY_ALPHA) {
+        assert_eq!(pixel, [x * 16, x * 16, x * 16, y * 20], "alpha {x},{y}");
+    }
+}
+
+/// Whatever arrives, the client must survive it.
+#[test]
+fn a_damaged_png_is_refused() {
+    for png in [RGB, RGBA16, PALETTE, BITS, GRAY_ALPHA] {
+        let png = crate::integration::decode_base64(png).unwrap();
+        for length in 0..png.len() {
+            let _ = decode_png(&png[..length]);
+        }
+        for index in 0..png.len() {
+            for value in [0, 1, 0x7f, 0xff] {
+                let mut damaged = png.clone();
+                damaged[index] = value;
+                let _ = decode_png(&damaged);
+            }
+        }
+        let mut interlaced = png.clone();
+        interlaced[28] = 1;
+        assert!(decode_png(&interlaced).is_none());
+        let mut huge = png;
+        huge[16..24].fill(0xff);
+        assert!(decode_png(&huge).is_none());
+    }
+}
+
 #[test]
 fn damaged_uploads_are_ignored() {
     let mut host = host();

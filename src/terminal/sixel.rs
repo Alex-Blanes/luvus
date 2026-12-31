@@ -353,24 +353,23 @@ impl Crop {
 
 impl Upload {
     fn decode(self) -> Option<Image> {
-        let (width, height, data, channels) = match self.format {
-            100 => decode_png(&self.data)?,
-            24 => (self.width, self.height, self.data, 3),
-            32 => (self.width, self.height, self.data, 4),
+        let (width, height, channels) = match self.format {
+            100 => return decode_png(&self.data),
+            24 => (self.width, self.height, 3),
+            32 => (self.width, self.height, 4),
             _ => return None,
         };
-        let pixels = data
+        let pixels = self
+            .data
             .chunks_exact(channels)
             .map(|pixel| match *pixel {
-                [gray] => [gray, gray, gray, 255],
-                [gray, alpha] => [gray, gray, gray, alpha],
                 [red, green, blue] => [red, green, blue, 255],
-                [red, green, blue, alpha, ..] => [red, green, blue, alpha],
-                [] => [0; 4],
+                [red, green, blue, alpha] => [red, green, blue, alpha],
+                _ => [0; 4],
             })
             .collect::<Vec<_>>();
-        let expected = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
-        (expected > 0 && pixels.len() == expected).then_some(Image {
+        let expected = u64::from(width) * u64::from(height);
+        (expected > 0 && pixels.len() as u64 == expected).then_some(Image {
             width,
             height,
             pixels,
@@ -378,15 +377,130 @@ impl Upload {
     }
 }
 
-/// Width, height, samples and channels of a PNG, as 8-bit samples.
-fn decode_png(data: &[u8]) -> Option<(u32, u32, Vec<u8>, usize)> {
-    let mut decoder = png::Decoder::new(io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let mut samples = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut samples).ok()?;
-    samples.truncate(info.buffer_size());
-    Some((info.width, info.height, samples, info.color_type.samples()))
+/// Far more than the server accepts, and small enough to allocate.
+const MAX_PNG_SIDE: u32 = 1 << 14;
+const MAX_PNG_BYTES: usize = 1 << 27;
+
+/// The server has checked the file already, checksums included, so this only
+/// reads it and refuses what it cannot follow.
+///
+/// shortcut: an interlaced PNG is not drawn, and only a palette can carry a
+/// transparent color; add those if a program sends them.
+fn decode_png(data: &[u8]) -> Option<Image> {
+    let mut rest = data.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let (mut header, mut palette, mut alphas) = (&[][..], &[][..], &[][..]);
+    let mut packed = Vec::new();
+    while let Some((length, tail)) = rest.split_first_chunk::<4>() {
+        let (kind, tail) = tail.split_first_chunk::<4>()?;
+        let (body, tail) = tail.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+        match kind {
+            b"IHDR" => header = body,
+            b"PLTE" => palette = body,
+            b"tRNS" => alphas = body,
+            b"IDAT" => packed.extend_from_slice(body),
+            _ => {}
+        }
+        rest = tail.get(4..)?;
+    }
+    let (width, header) = header.split_first_chunk::<4>()?;
+    let (height, header) = header.split_first_chunk::<4>()?;
+    let (width, height) = (u32::from_be_bytes(*width), u32::from_be_bytes(*height));
+    let &[depth @ (1 | 2 | 4 | 8 | 16), color, 0, 0, 0] = header else {
+        return None;
+    };
+    let channels = match color {
+        0 | 3 => 1,
+        4 if depth >= 8 => 2,
+        2 if depth >= 8 => 3,
+        6 if depth >= 8 => 4,
+        _ => return None,
+    };
+    if width == 0 || height == 0 || width.max(height) > MAX_PNG_SIDE {
+        return None;
+    }
+    let (columns, depth) = (width as usize, usize::from(depth));
+    let stride = (columns * channels * depth).div_ceil(8);
+    let size = (stride + 1) * height as usize;
+    if size > MAX_PNG_BYTES {
+        return None;
+    }
+    let mut rows = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&packed, size)
+        .ok()
+        .filter(|rows| rows.len() == size)?;
+    unfilter(&mut rows, stride, (channels * depth / 8).max(1))?;
+
+    let mut pixels = Vec::with_capacity(columns * height as usize);
+    for row in rows.chunks_exact(stride + 1).map(|row| &row[1..]) {
+        // The top eight bits of a sample, or all of a shorter one.
+        let sample = |index: usize| match depth {
+            16 => row[index * 2],
+            8 => row[index],
+            _ => {
+                let bit = index * depth;
+                row[bit / 8] >> (8 - depth - bit % 8) & ((1 << depth) - 1)
+            }
+        };
+        let gray = |index| match depth {
+            1 | 2 | 4 => sample(index) * (255 / ((1 << depth) - 1)),
+            _ => sample(index),
+        };
+        for column in 0..columns {
+            let at = column * channels;
+            pixels.push(match color {
+                0 => [gray(at), gray(at), gray(at), 255],
+                2 => [sample(at), sample(at + 1), sample(at + 2), 255],
+                3 => {
+                    let entry = usize::from(sample(at));
+                    let color = palette.get(entry * 3..entry * 3 + 3)?;
+                    let alpha = alphas.get(entry).copied().unwrap_or(255);
+                    [color[0], color[1], color[2], alpha]
+                }
+                4 => [sample(at), sample(at), sample(at), sample(at + 1)],
+                _ => [sample(at), sample(at + 1), sample(at + 2), sample(at + 3)],
+            });
+        }
+    }
+    Some(Image {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// Undo each row's filter in place. `back` is how far the same sample of the
+/// pixel to the left is.
+fn unfilter(rows: &mut [u8], stride: usize, back: usize) -> Option<()> {
+    let mut above = vec![0; stride];
+    for row in rows.chunks_exact_mut(stride + 1) {
+        let (filter, line) = row.split_first_mut()?;
+        for index in 0..stride {
+            let left = index.checked_sub(back).map_or(0, |index| line[index]);
+            let corner = index.checked_sub(back).map_or(0, |index| above[index]);
+            let up = above[index];
+            let guess = match *filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let [a, b, c] = [left, up, corner].map(i16::from);
+                    let (to_left, to_up) = ((b - c).abs(), (a - c).abs());
+                    let to_corner = (a + b - 2 * c).abs();
+                    if to_left <= to_up && to_left <= to_corner {
+                        left
+                    } else if to_up <= to_corner {
+                        up
+                    } else {
+                        corner
+                    }
+                }
+                _ => return None,
+            };
+            line[index] = line[index].wrapping_add(guess);
+        }
+        above.copy_from_slice(line);
+    }
+    Some(())
 }
 
 fn encode(image: &Image, crop: Crop, columns: u16, rows: u16) -> Vec<u8> {
