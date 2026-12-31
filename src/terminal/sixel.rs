@@ -10,7 +10,6 @@
 //! when some of its cells were printed over.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -62,7 +61,7 @@ pub(crate) fn apply(graphics: &[u8]) {
 }
 
 /// Uncover the cells of removed images, then draw every image that is missing.
-pub(crate) fn flush(out: &mut impl Write) -> io::Result<()> {
+pub(crate) fn flush(out: &mut dyn Write) -> io::Result<()> {
     with_host(|host| host.flush(out))
 }
 
@@ -73,12 +72,16 @@ struct Host {
     /// a cell never printed.
     cells: Vec<Option<Cell>>,
     upload: Option<Upload>,
-    images: HashMap<u32, Image>,
+    // A screen holds a handful of each, so plain lists do.
+    images: Vec<(u32, Image)>,
     /// By image and placement id, as the server names them.
-    placements: BTreeMap<(u32, u32), Placement>,
-    encoded: HashMap<(u32, Crop, u16, u16), Arc<[u8]>>,
+    placements: Vec<((u32, u32), Placement)>,
+    encoded: Vec<(Encoding, Arc<[u8]>)>,
     uncovered: Vec<Rect>,
 }
+
+/// What an encoded image depends on: its id, the part shown, and the cells.
+type Encoding = (u32, Crop, u16, u16);
 
 struct Upload {
     id: u32,
@@ -95,7 +98,7 @@ struct Image {
 }
 
 /// The part of an image to show, in its own pixels.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Crop {
     x: u32,
     y: u32,
@@ -128,7 +131,7 @@ impl Host {
                 self.cells[index + 1] = None;
             }
             self.cells[index] = Some(cell.clone());
-            for placement in self.placements.values_mut() {
+            for (_, placement) in &mut self.placements {
                 if placement.area.contains((*x, *y).into()) {
                     placement.drawn = false;
                 }
@@ -185,7 +188,7 @@ impl Host {
                         let id = upload.id;
                         self.forget(id);
                         if let Some(image) = upload.decode() {
-                            self.images.insert(id, image);
+                            self.images.push((id, image));
                         }
                     }
                 }
@@ -195,7 +198,7 @@ impl Host {
 
     fn place(&mut self, control: &Control, (x, y): (u16, u16)) {
         let id = control.number("i");
-        let Some(image) = self.images.get(&id) else {
+        let Some((_, image)) = self.images.iter().find(|(known, _)| *known == id) else {
             return;
         };
         let area = Rect {
@@ -217,14 +220,14 @@ impl Host {
         // shortcut: ignores the X/Y pixel offset inside the first cell, so such
         // an image sits less than one cell off; add it if a program needs it.
         let key = (id, crop, area.width, area.height);
-        let sixel = match self.encoded.get(&key) {
-            Some(sixel) => Arc::clone(sixel),
+        let sixel = match self.encoded.iter().find(|(known, _)| *known == key) {
+            Some((_, sixel)) => Arc::clone(sixel),
             None => {
                 let sixel: Arc<[u8]> = encode(image, crop, area.width, area.height).into();
                 if self.encoded.len() >= MAX_ENCODED {
                     self.encoded.clear();
                 }
-                self.encoded.insert(key, Arc::clone(&sixel));
+                self.encoded.push((key, Arc::clone(&sixel)));
                 sixel
             }
         };
@@ -234,9 +237,9 @@ impl Host {
             sixel,
             drawn: false,
         };
-        if let Some(old) = self.placements.insert((id, control.number("p")), placement) {
-            self.uncovered.push(old.area);
-        }
+        let key = (id, control.number("p"));
+        self.remove_placements(|known| *known == key);
+        self.placements.push((key, placement));
     }
 
     fn delete(&mut self, control: &Control) {
@@ -251,13 +254,13 @@ impl Host {
     /// Drop an image's pixels and everything drawn from them.
     fn forget(&mut self, id: u32) {
         self.remove_placements(|key| key.0 == id);
-        self.encoded.retain(|key, _| key.0 != id);
-        self.images.remove(&id);
+        self.encoded.retain(|(key, _)| key.0 != id);
+        self.images.retain(|(known, _)| *known != id);
     }
 
     fn remove_placements(&mut self, gone: impl Fn(&(u32, u32)) -> bool) {
         let uncovered = &mut self.uncovered;
-        self.placements.retain(|key, placement| {
+        self.placements.retain(|(key, placement)| {
             let gone = gone(key);
             if gone {
                 uncovered.push(placement.area);
@@ -266,8 +269,8 @@ impl Host {
         });
     }
 
-    fn flush(&mut self, out: &mut impl Write) -> io::Result<()> {
-        if self.uncovered.is_empty() && self.placements.values().all(|placement| placement.drawn) {
+    fn flush(&mut self, out: &mut dyn Write) -> io::Result<()> {
+        if self.uncovered.is_empty() && self.placements.iter().all(|(_, image)| image.drawn) {
             return Ok(());
         }
         out.write_all(b"\x1b7")?;
@@ -279,23 +282,26 @@ impl Host {
                 Some((position.x, position.y, cell))
             });
             CrosstermBackend::new(&mut *out).draw(cells)?;
-            for placement in self.placements.values_mut() {
+            for (_, placement) in &mut self.placements {
                 placement.drawn &= !placement.area.intersects(area);
             }
         }
         // Lowest first; drawing one covers those above it that it touches.
-        let mut order = self.placements.values_mut().collect::<Vec<_>>();
-        order.sort_by_key(|placement| placement.z);
-        for index in 0..order.len() {
-            if order[index].drawn {
-                continue;
-            }
-            let area = order[index].area;
+        while let Some((lowest, (_, placement))) = self
+            .placements
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, (_, placement))| !placement.drawn)
+            .min_by_key(|(_, (_, placement))| placement.z)
+        {
+            let (area, z) = (placement.area, placement.z);
             write!(out, "\x1b[{};{}H", area.y + 1, area.x + 1)?;
-            out.write_all(&order[index].sixel)?;
-            order[index].drawn = true;
-            for above in &mut order[index + 1..] {
-                above.drawn &= !above.area.intersects(area);
+            out.write_all(&placement.sixel)?;
+            placement.drawn = true;
+            for (index, (_, above)) in self.placements.iter_mut().enumerate() {
+                if (above.z, index) > (z, lowest) {
+                    above.drawn &= !above.area.intersects(area);
+                }
             }
         }
         out.write_all(b"\x1b8")
@@ -526,16 +532,24 @@ fn encode(image: &Image, crop: Crop, columns: u16, rows: u16) -> Vec<u8> {
 
 /// Six rows of pixels: one line of bit columns for each color they use.
 fn encode_band(out: &mut Vec<u8>, band: &[u8], width: usize) {
-    let mut lines: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+    let mut lines = vec![0u8; MAX_COLORS * width];
+    let mut used = [false; MAX_COLORS];
     for (row, pixels) in band.chunks(width).enumerate() {
         for (column, color) in pixels.iter().enumerate() {
             if *color != TRANSPARENT {
-                lines.entry(*color).or_insert_with(|| vec![0; width])[column] |= 1 << row;
+                let color = usize::from(*color);
+                used[color] = true;
+                lines[color * width + column] |= 1 << row;
             }
         }
     }
-    for (index, (color, bits)) in lines.iter().enumerate() {
-        if index > 0 {
+    let mut first = true;
+    for (color, bits) in lines
+        .chunks(width)
+        .enumerate()
+        .filter(|(color, _)| used[*color])
+    {
+        if !std::mem::take(&mut first) {
             out.push(b'$');
         }
         out.extend(format!("#{color}").into_bytes());
@@ -635,18 +649,27 @@ fn reduce_colors(pixels: &[[u8; 4]]) -> (Vec<[u8; 3]>, Vec<u8>) {
         let Some(index) = widest.filter(|index| groups[*index].0 .0 > 0) else {
             break;
         };
-        let ((_, axis), mut group) = groups.swap_remove(index);
-        group.sort_by_key(|bin| channel(*bin, axis));
-        let total: u64 = group.iter().map(|bin| bins[usize::from(*bin)].count).sum();
-        let mut before = 0;
-        let half = group
+        let ((_, axis), group) = groups.swap_remove(index);
+        let mut counts = [0; 1 << COLOR_BITS];
+        for bin in &group {
+            counts[usize::from(channel(*bin, axis))] += bins[usize::from(*bin)].count;
+        }
+        // Up to the value that reaches half of the pixels, but never all of them.
+        let highest = group
             .iter()
-            .position(|bin| {
-                before += bins[usize::from(*bin)].count;
-                before * 2 >= total
-            })
+            .map(|bin| channel(*bin, axis))
+            .max()
             .unwrap_or(0);
-        let rest = group.split_off((half + 1).min(group.len() - 1));
+        let (total, mut before, mut limit) = (counts.iter().sum::<u64>(), 0, 0);
+        while limit + 1 < highest {
+            before += counts[usize::from(limit)];
+            if before * 2 >= total {
+                break;
+            }
+            limit += 1;
+        }
+        let (group, rest): (Vec<u16>, Vec<u16>) =
+            group.iter().partition(|bin| channel(**bin, axis) <= limit);
         groups.push((spread(&group), group));
         groups.push((spread(&rest), rest));
     }

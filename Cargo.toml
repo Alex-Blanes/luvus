@@ -141,6 +141,10 @@ windows-sys = { version = "0.61", features = [
 lto = "thin"
 strip = true
 
+# This fork: small previews are its only use, so size matters more than speed.
+[profile.release.package.miniz_oxide]
+opt-level = "s"
+
 # `vte`'s synchronized-update buffer is allocated lazily in our pinned local
 # patch. The upstream 0.15.0 release reserves 2 MiB for every terminal parser,
 # even when the terminal never uses synchronized updates.

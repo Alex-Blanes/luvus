@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 /// What a Sixel draws: its width and the color of each pixel, `None` where it
