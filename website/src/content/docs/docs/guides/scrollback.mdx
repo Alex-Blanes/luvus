@@ -155,8 +155,16 @@ host explicitly accepts graphics asks once with `CSI 16 t` during attachment.
 If that bounded query returns no valid size, graphics stay disabled: Luvus does
 not guess, poll, repeat the query, or acknowledge child graphics queries as
 supported. Late cell-size replies do not restore graphics through the current
-Crossterm input path. Reattach to try again. Windows and the `--local` text
-renderer do not currently advertise Kitty drawing support.
+Crossterm input path. Reattach to try again. The `--local` text renderer does
+not advertise Kitty drawing support.
+
+Panes that run on Windows need one more step (this fork). The console host that
+comes with Windows drops images before Luvus sees them; the one Microsoft
+publishes with Windows Terminal passes them on. Take `conpty.dll` and
+`OpenConsole.exe` for your processor from the `Microsoft.Windows.Console.ConPTY`
+package of a [Windows Terminal release](https://github.com/microsoft/terminal/releases),
+put both next to `luvus.exe`, and restart the Luvus server. Delete them to go
+back. Panes of a Linux or macOS machine do not need this.
 
 Animation-frame transmission, selection, and composition (`a=f`, `a=a`, `a=c`)
 are not implemented. Luvus rejects those commands instead of overwriting a
