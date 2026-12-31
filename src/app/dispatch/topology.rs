@@ -234,7 +234,6 @@ impl App {
                 }
             };
             let tab = param_usize(p, "tab");
-            let ws = param_usize(p, "workspace");
             let target_pane = match p.get("target_pane") {
                 None | Some(Value::Null) => None,
                 Some(value) => Some(PaneId(parse_u32_value(value, "target_pane")?)),
@@ -242,14 +241,21 @@ impl App {
             // Count a present `tab` even when it is malformed, so a bad value is
             // rejected below instead of being ignored beside `target_pane`.
             let tab_given = tab.is_some() || p.get("tab").is_some_and(|value| !value.is_null());
-            let destinations = usize::from(new_tab)
-                + usize::from(tab_given)
-                + usize::from(ws.is_some())
-                + usize::from(target_pane.is_some());
-            if destinations != 1 {
+            let destinations =
+                usize::from(new_tab) + usize::from(tab_given) + usize::from(target_pane.is_some());
+            let workspace = self.optional_socket_workspace(p)?;
+            if workspace.is_some() && target_pane.is_some() {
                 return Err((
                     "invalid_request".to_string(),
-                    "pass exactly one destination: tab (1-based), workspace, new_tab=true, or target_pane"
+                    "target_pane already names its workspace; omit workspace and workspace_id"
+                        .to_string(),
+                ));
+            }
+            // A workspace alone means a new tab there.
+            if destinations != 1 && !(destinations == 0 && workspace.is_some()) {
+                return Err((
+                    "invalid_request".to_string(),
+                    "pass exactly one destination: tab (1-based), new_tab=true, target_pane, or workspace"
                         .to_string(),
                 ));
             }
@@ -273,10 +279,18 @@ impl App {
                     }
                 };
                 MoveTarget::NextTo { pane: anchor, axis }
+            } else if let Some(index) = workspace {
+                let id = self
+                    .workspaces
+                    .get(index)
+                    .map(|workspace| workspace.id.clone())
+                    .ok_or_else(|| workspace_update_error(index, WorkspaceUpdateError::NotFound))?;
+                let tab = tab_given
+                    .then(|| required_one_based_param(p, "tab"))
+                    .transpose()?;
+                MoveTarget::Workspace { id, tab }
             } else if new_tab {
                 MoveTarget::NewTab
-            } else if let Some(wi) = ws {
-                MoveTarget::Workspace(wi)
             } else {
                 MoveTarget::Tab(required_one_based_param(p, "tab")?)
             };

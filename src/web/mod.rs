@@ -16,7 +16,7 @@ use auth::{BrowserAuthority, DeviceFile};
 use server::{
     allowed_hosts, normalize_origin, normalize_public_origin, startup_allows_origin, BridgeState,
 };
-use uhp::UhpAccess;
+use uhp::{HelperAccess, UhpAccess};
 
 /// Where `--remember-devices` keeps paired browsers, in the session directory.
 const DEVICE_FILE: &str = "web-devices.json";
@@ -86,9 +86,15 @@ pub(crate) fn run_cli(args: &[String]) -> Result<i32> {
 
 async fn run(session: String, options: Options) -> Result<()> {
     let uhp = Arc::new(
-        UhpAccess::start(session.clone(), options.control, options.allow_layout)
-            .map_err(anyhow::Error::msg)
-            .context("could not establish scoped web authority")?,
+        UhpAccess::start(
+            session.clone(),
+            HelperAccess {
+                control: options.control,
+                layout: options.allow_layout,
+            },
+        )
+        .map_err(anyhow::Error::msg)
+        .context("could not establish scoped web authority")?,
     );
     tokio::spawn(Arc::clone(&uhp).supervise());
     // Bind before building the state: the Host allowlist needs the real port,
