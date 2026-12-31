@@ -40,13 +40,22 @@ try {
   assert.equal((await request(second.socket, "tab-devices", "web.devices.status", {})).paired_devices, 1);
   await request(second.socket, "tab-snapshot", "session.snapshot", {});
   await rejected(paired, { code }); // Spent links still cannot pair a different browser.
-  // A page from an older bridge sends no subprotocols and is told to reload.
-  const outdated = new WebSocket(paired.origin.replace(/^http/, "ws") + "/bridge", { origin: paired.origin });
-  sockets.add(outdated);
-  const reload = waitFor(outdated, (frame) => frame.type === "error");
-  await opened(outdated);
-  // `forbidden` is the code that page's client stops retrying on.
-  assert.equal((await reload).code, "forbidden");
+  // This fork still takes credentials from the first frame, which is how its
+  // Android app and pages from an older bridge send them.
+  const firstFrame = async (credential) => {
+    const older = new WebSocket(paired.origin.replace(/^http/, "ws") + "/bridge", { origin: paired.origin });
+    sockets.add(older);
+    const answer = waitFor(older, (frame) => frame.type === "ready" || frame.type === "error");
+    await opened(older);
+    older.send(JSON.stringify({ type: "authenticate", ...credential }));
+    const frame = await answer;
+    older.terminate();
+    sockets.delete(older);
+    return frame;
+  };
+  assert.equal((await firstFrame({ ticket: ready.ticket })).type, "ready");
+  // `forbidden` is the code that such a client stops retrying on.
+  assert.equal((await firstFrame({ ticket: "gone" })).code, "forbidden");
 
   const capabilities = await request(socket, "capabilities", "uhp.capabilities", {});
   assert.equal(capabilities.type, "uhp_capabilities");
