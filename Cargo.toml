@@ -100,6 +100,10 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal",
 # Jiff is local-only: it reads the OS timezone database (with a Windows bundle)
 # and performs no runtime network access.
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+[dev-dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+
 # `libc` (setsid + macOS proc_pidinfo) is only needed on Unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -109,6 +113,8 @@ libc = "0.2"
 # process snapshot for agent/runtime inspection. `Win32_Storage_FileSystem` is
 # there for the drive-letter bitmask the folder picker lists.
 [target.'cfg(windows)'.dependencies]
+# This fork: unpacks the server's PNG images, which the client redraws as Sixel.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 widestring = "1"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
@@ -134,6 +140,10 @@ windows-sys = { version = "0.61", features = [
 [profile.release]
 lto = "thin"
 strip = true
+
+# This fork: small previews are its only use, so size matters more than speed.
+[profile.release.package.miniz_oxide]
+opt-level = "s"
 
 # `vte`'s synchronized-update buffer is allocated lazily in our pinned local
 # patch. The upstream 0.15.0 release reserves 2 MiB for every terminal parser,

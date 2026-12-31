@@ -73,6 +73,7 @@ impl HostPlacements {
     }
 
     pub(super) fn hide(&mut self, out: &mut impl Write) -> io::Result<()> {
+        let mut deletes = Vec::new();
         for word in &self.words {
             let mut bits = self.images[*word];
             while bits != 0 {
@@ -80,9 +81,14 @@ impl HostPlacements {
                 let id = FIRST + (*word * 64) as u32 + bit;
                 // Lowercase i removes this image's placements, preserving
                 // retained pixel data and every image not owned by this view.
-                write!(out, "\x1b_Ga=d,d=i,i={id},q=2;\x1b\\")?;
+                write!(deletes, "\x1b_Ga=d,d=i,i={id},q=2;\x1b\\")?;
                 bits &= bits - 1;
             }
+        }
+        crate::ipc::client::write_host_graphics(out, &deletes)?;
+        #[cfg(windows)]
+        if crate::terminal::sixel::active() {
+            crate::terminal::sixel::flush(out)?;
         }
         out.flush()?;
         self.reset();

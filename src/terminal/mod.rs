@@ -12,6 +12,8 @@ pub mod kitty_graphics;
 pub mod program_resume;
 pub mod program_status;
 pub mod pty;
+#[cfg(any(windows, test))]
+pub(crate) mod sixel;
 pub mod theme_probe;
 pub mod upload;
 pub mod vt;
