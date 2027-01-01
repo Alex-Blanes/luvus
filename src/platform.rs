@@ -2264,6 +2264,15 @@ pub fn is_openable_url(url: &str) -> bool {
 /// browser cold-start cannot stall the event loop and the opener leaves no
 /// zombie behind in a long-running client.
 pub fn open_url(url: &str) {
+    // A server on another system sends a file of this PC as its URI (this
+    // fork). `open_file` refuses programs and files that are not here.
+    #[cfg(windows)]
+    if crate::links::is_windows_drive_uri(url) {
+        if let Some(path) = crate::links::file_uri_path(url) {
+            open_file(path);
+        }
+        return;
+    }
     if !is_openable_url(url) {
         return;
     }

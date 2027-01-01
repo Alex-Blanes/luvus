@@ -397,6 +397,12 @@ When an agent such as Claude prints a terminal file hyperlink, luvus uses its
 validated local file target rather than guessing from the visible label. It
 then follows the same **File click behavior** and **Open files with** settings.
 
+In this fork, an agent on a Linux or macOS machine can also link a file by its
+path on your Windows PC, such as `file:///P:/report.pdf` for a network drive. The
+server cannot check that path, so `Ctrl`+click sends it to your PC, which opens
+it in its default app. Programs, scripts, installers and shortcuts are refused,
+and a file that is not there does nothing.
+
 If the agent prints a plain path instead, holding `Ctrl` lets luvus project the
 validated path as a local file link for the outer terminal too. This prevents a
 label such as `server/scripts/task.mjs` from being mistaken for a web address.

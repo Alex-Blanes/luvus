@@ -99,6 +99,21 @@ pub fn file_uri_path(uri: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// Whether `uri` names a file on a Windows drive (`file:///P:/notes.pdf`).
+///
+/// A server on another system cannot check such a path. The client in front of
+/// the user can, so the click is sent there (this fork).
+pub fn is_windows_drive_uri(uri: &str) -> bool {
+    let Some(path) = uri.strip_prefix("file:///") else {
+        return false;
+    };
+    let bytes = path.as_bytes();
+    file_uri_path(uri).is_some()
+        && bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":/"
+}
+
 fn percent_decode_uri_path(encoded: &str) -> Option<String> {
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -499,6 +514,24 @@ mod tests {
             "https://example.com/path.rs",
         ] {
             assert_eq!(file_uri_path(rejected), None, "accepted {rejected:?}");
+        }
+    }
+
+    #[test]
+    fn windows_drive_uris_are_told_apart() {
+        for ok in ["file:///P:/a.png", "file:///c:/El%20Mot%C3%ADn/a.pdf"] {
+            assert!(is_windows_drive_uri(ok), "{ok:?}");
+        }
+        for no in [
+            "file:///home/Alex/a.png",
+            "file:///P:/",
+            "file:///P:a.png",
+            "file:////server/share/a.png",
+            "file://server/P:/a.png",
+            "file:///P:/a.png?x",
+            "https://example.com/P:/a.png",
+        ] {
+            assert!(!is_windows_drive_uri(no), "{no:?}");
         }
     }
 
