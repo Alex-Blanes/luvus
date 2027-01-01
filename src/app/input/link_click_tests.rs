@@ -1368,6 +1368,27 @@ fn unsupported_osc8_target_is_inert_without_label_fallback() {
     assert_eq!(app.link_at_screen(at.0, at.1), None);
 }
 
+/// An agent on a Linux server links a file by its path on the user's Windows
+/// PC (this fork). The server cannot check it, so the click goes to the client.
+#[cfg(not(windows))]
+#[test]
+fn ctrl_click_sends_a_windows_drive_file_to_the_client() {
+    let _env = crate::persist::test_env("link-osc8-windows-drive");
+    let uri = "file:///P:/El%20Mot%C3%ADn/vista.png";
+    let (mut app, _term, at) = fixture_showing_osc8("vista.png", uri, 2);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_event(mouse(kind, at, KeyModifiers::CONTROL));
+    }
+    assert_eq!(app.pending_open_url.as_deref(), Some(uri));
+    assert!(
+        app.pending_open_file.is_none(),
+        "never opened on the server"
+    );
+}
+
 #[test]
 fn http_osc8_target_opens_even_when_its_label_looks_like_a_file() {
     let _env = crate::persist::test_env("link-osc8-http");

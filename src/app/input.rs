@@ -9,6 +9,12 @@ use crate::terminal::keyboard::KittyKeyboardFlags;
 use ratatui::crossterm::event::KeyEventState;
 use unicode_width::UnicodeWidthChar;
 
+/// A file of the Windows PC in front of the user, printed by an agent on a
+/// server that is not Windows (this fork). Only that client can open it.
+fn is_client_file_url(uri: &str) -> bool {
+    cfg!(not(windows)) && crate::links::is_windows_drive_uri(uri)
+}
+
 /// Keep the command overlay useful when a just-spawned child has not appeared
 /// in the platform process snapshot yet. The OS tree remains authoritative for
 /// every process it reports; the pane's launch command only fills a missing
@@ -4767,7 +4773,12 @@ impl App {
                 crate::links::Hit::Path { line, .. } => *line,
                 crate::links::Hit::Url(_) => None,
             });
-            let (hit, target) = if let Some(path) = crate::links::file_uri_path(uri) {
+            let (hit, target) = if is_client_file_url(uri) {
+                (
+                    crate::links::Hit::Url(uri.to_string()),
+                    LinkTarget::Url(uri.to_string()),
+                )
+            } else if let Some(path) = crate::links::file_uri_path(uri) {
                 if !path.is_file() {
                     return None;
                 }
@@ -4863,7 +4874,7 @@ impl App {
     /// Re-checks the scheme here as well as at the spawn: this is reachable from
     /// the context menu and the socket, not only from the click path.
     pub fn open_url(&mut self, url: String) {
-        if !crate::platform::is_openable_url(&url) {
+        if !crate::platform::is_openable_url(&url) && !is_client_file_url(&url) {
             return;
         }
         self.show_toast(crate::ui::truncate(&url, 60));
