@@ -269,3 +269,9 @@ every chord must contain `Ctrl`, `Alt`, or `Shift`, and printable characters
 additionally require `Ctrl` or `Alt`. The panel normalizes these for display,
 for example `option+right` becomes `Alt+Right` and `shift+ctrl+pagedown` becomes
 `Ctrl+Shift+PageDown`.
+
+With [saved machines](/docs/guides/machines/), the direct `next_node` and
+`prev_node` shortcuts follow the whole Workspaces list: after the last workspace
+of one machine comes the first one of the next connected machine. The client
+reads these two from the configuration of the computer it runs on, and needs the
+sidebar visible. Their prefix bindings stay inside the machine on screen.

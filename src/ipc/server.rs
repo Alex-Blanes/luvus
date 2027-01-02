@@ -1127,7 +1127,12 @@ fn apply(
             else {
                 return false;
             };
-            app.active_ws = index;
+            // This fork: the workspace shortcuts arrive here too, so keep the
+            // focus history and leave scroll mode as the native path does.
+            let workspace = &app.workspaces[index];
+            let tab = workspace.active_tab.min(workspace.tabs.len() - 1);
+            let pane = workspace.tabs[tab].layout.focus;
+            app.focus_location(index, tab, pane);
             app.sidebar_focus = None;
             app.files_focused = false;
             true

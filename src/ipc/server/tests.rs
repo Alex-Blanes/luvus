@@ -2120,6 +2120,8 @@ fn machine_client_can_focus_local_workspace_while_surface_is_suspended() {
         &mut next_activity,
     ));
     app.sidebar_focus = Some(crate::app::SidebarListFocus::Workspaces);
+    assert!(app.create_workspace_at(std::env::temp_dir()));
+    app.scroll_pane = Some(app.layout().focus);
     assert!(apply(
         AppEvent::ClientShellWorkspaceFocus {
             id: 7,
@@ -2133,6 +2135,7 @@ fn machine_client_can_focus_local_workspace_while_surface_is_suspended() {
     ));
     assert_eq!(app.active_ws, 0);
     assert_eq!(app.sidebar_focus, None);
+    assert_eq!(app.scroll_pane, None, "scroll mode ends with its pane");
     assert_eq!(
         foreground, None,
         "focus does not prematurely activate the surface"
