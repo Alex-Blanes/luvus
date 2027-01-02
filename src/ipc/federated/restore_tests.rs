@@ -1218,3 +1218,121 @@ fn typing_that_cannot_be_sent_any_more_is_not_lost_silently() {
     let both = format!("active machine connection lost; {dropped}");
     assert_eq!(h.dock.warning.as_deref(), Some(both.as_str()));
 }
+
+fn step_through_workspaces(h: &mut ClientHarness, code: KeyCode) -> bool {
+    let key = KeyEvent::new(code, KeyModifiers::ALT);
+    h.input(&ClientMessage::Key(key)).unwrap_or_else(|error| {
+        // A switch needs the terminal size, which CI does not have.
+        assert!(crossterm::terminal::size().is_err(), "{error}");
+        true
+    })
+}
+
+fn switches_to(h: &ClientHarness, endpoint: &Endpoint) -> bool {
+    h.candidate
+        .as_ref()
+        .map_or(crossterm::terminal::size().is_err(), |candidate| {
+            candidate.endpoint == *endpoint
+        })
+}
+
+/// The next workspace asked of `unread`, past the messages of a switch.
+fn focused(unread: &crate::machine::link::Unread) -> String {
+    loop {
+        if let ClientMessage::ShellWorkspaceFocus { workspace_id } = take(unread) {
+            return workspace_id;
+        }
+    }
+}
+
+fn active_workspace(id: &str) -> protocol::ShellWorkspace {
+    protocol::ShellWorkspace {
+        active: true,
+        ..workspace(id)
+    }
+}
+
+fn workspace_shortcuts() {
+    let mut config = crate::config::load();
+    for (command, chord) in [("next_node", "alt+pagedown"), ("prev_node", "alt+pageup")] {
+        config
+            .direct_keybindings
+            .insert(command.into(), chord.into());
+    }
+    crate::config::save(&config);
+}
+
+#[test]
+fn workspace_shortcuts_cross_machines_in_dock_order() {
+    let _env = crate::persist::test_env("cycle-machines");
+    workspace_shortcuts();
+    let mut h = ClientHarness::new();
+    h.dock.rect = Some(dock_rect());
+    h.dock.local_workspaces = vec![workspace("local-1"), active_workspace("local-2")];
+    let nas = online(&mut h, "nas", 64, 64);
+    let connected = h.machines.get_mut("nas").unwrap();
+    connected.runtime.workspaces = vec![active_workspace("nas-1"), workspace("nas-2")];
+    // A machine that is not connected is skipped.
+    let mut off = machine("off");
+    off.runtime.workspaces = vec![active_workspace("off-1")];
+    h.machines.insert("off".into(), off);
+
+    assert!(step_through_workspaces(&mut h, KeyCode::PageDown));
+    assert_eq!(focused(&nas), "nas-1", "past the last local workspace");
+    assert!(switches_to(&h, &remote("nas")));
+
+    // Pressed again before the first switch shows.
+    assert!(step_through_workspaces(&mut h, KeyCode::PageDown));
+    assert_eq!(focused(&nas), "nas-2");
+
+    // The screen caught up; the last one wraps to the first local workspace.
+    h.active = remote("nas");
+    h.candidate = None;
+    h.machines.get_mut("nas").unwrap().runtime.workspaces =
+        vec![workspace("nas-1"), active_workspace("nas-2")];
+    cycle::settle(&mut h.dock, &h.machines, &h.active);
+    assert!(h.dock.cycle.is_none());
+    assert!(step_through_workspaces(&mut h, KeyCode::PageDown));
+    assert!(matches!(
+        h.wire(),
+        ClientMessage::ShellWorkspaceFocus { workspace_id } if workspace_id == "local-1"
+    ));
+    assert!(switches_to(&h, &Endpoint::Local));
+
+    // Turning back before that switch shows stays on this machine.
+    assert!(step_through_workspaces(&mut h, KeyCode::PageUp));
+    assert_eq!(focused(&nas), "nas-2");
+    assert!(switches_to(&h, &remote("nas")));
+}
+
+#[test]
+fn workspace_shortcuts_leave_other_keys_and_native_popups_alone() {
+    let _env = crate::persist::test_env("cycle-machines-passthrough");
+    let mut h = ClientHarness::new();
+    h.dock.rect = Some(dock_rect());
+    h.dock.local_workspaces = vec![active_workspace("local-1")];
+    let _nas = online(&mut h, "nas", 64, 64);
+    h.machines
+        .get_mut("nas")
+        .unwrap()
+        .runtime
+        .workspaces
+        .push(active_workspace("nas-1"));
+    assert!(
+        !step_through_workspaces(&mut h, KeyCode::PageDown),
+        "the shortcut is opt-in"
+    );
+
+    workspace_shortcuts();
+    assert!(!step_through_workspaces(&mut h, KeyCode::Right));
+    let plain = ClientMessage::Key(KeyCode::PageDown.into());
+    assert!(!h.input(&plain).unwrap());
+    h.dock.rect = Some(ShellDockRect {
+        workspace_modal: true,
+        ..dock_rect()
+    });
+    assert!(!step_through_workspaces(&mut h, KeyCode::PageDown));
+    h.dock.rect = None;
+    assert!(!step_through_workspaces(&mut h, KeyCode::PageDown));
+    assert!(h.candidate.is_none());
+}

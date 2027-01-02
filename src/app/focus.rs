@@ -102,12 +102,18 @@ impl App {
     }
 
     pub(super) fn cycle_workspace(&mut self, delta: isize) {
-        let n = self.workspaces.len() as isize;
-        let mut workspace = self.active_ws as isize;
+        // This fork: follow the order the sidebar shows, pins and worktrees
+        // included, not the order the workspaces were created in.
+        let order = self.workspace_display_order();
+        let n = order.len() as isize;
+        let mut row = order
+            .iter()
+            .position(|(index, _)| *index == self.active_ws)
+            .unwrap_or(0) as isize;
         // Skip workspaces without tabs: they have no pane to focus.
         for _ in 0..n {
-            workspace = ((workspace + delta) % n + n) % n;
-            let ws = &self.workspaces[workspace as usize];
+            row = (row + delta).rem_euclid(n);
+            let ws = &self.workspaces[order[row as usize].0];
             if let Some(tab) = ws.tabs.get(ws.active_tab) {
                 let pane = tab.layout.focus;
                 self.focus_pane_global(pane);

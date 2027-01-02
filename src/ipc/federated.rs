@@ -246,6 +246,7 @@ enum MachinePopup {
     },
 }
 
+mod cycle;
 mod graphics;
 mod modal_restore;
 use modal_restore::ModalRestore;
@@ -336,6 +337,9 @@ struct DockState {
     pending_rect: Option<Option<ShellDockRect>>,
     revealed_workspace: Option<(Endpoint, String, bool)>,
     pending_workspace_menu: Option<(Endpoint, String, u16, u16)>,
+    /// This fork: the last next/previous workspace step, from and to, until the
+    /// screen shows it.
+    cycle: Option<(cycle::Stop, cycle::Stop)>,
     machine_form: Option<MachineForm>,
     machine_draft: Option<MachineForm>,
     saved_ids: Vec<String>,
@@ -437,6 +441,7 @@ impl Default for DockState {
             pending_rect: None,
             revealed_workspace: None,
             pending_workspace_menu: None,
+            cycle: None,
             machine_form: None,
             machine_draft: None,
             saved_ids: Vec::new(),
@@ -873,6 +878,7 @@ fn run_inner(
         );
         expire_warning(&mut dock, Instant::now());
         if dock.dirty {
+            cycle::settle(&mut dock, &machines, &active);
             paint_dock(
                 terminal,
                 &mut dock,
@@ -3167,6 +3173,21 @@ fn handle_dock_input<B: ratatui::backend::Backend<Error = std::io::Error> + std:
         && matches!(message, ClientMessage::Key(_) | ClientMessage::Paste(_))
     {
         return Ok(false);
+    }
+    // Without a dock there is no list to follow, and no way to know of a modal.
+    if let (ClientMessage::Key(key), Some(_)) = (message, dock.rect) {
+        if let Some(delta) = cycle::step(key) {
+            return cycle::cycle_workspace(
+                delta,
+                dock,
+                held,
+                active,
+                candidate,
+                pending_endpoint,
+                machines,
+                local_writer,
+            );
+        }
     }
     if dock.navigation.is_some() && dock.focus_seen {
         if let ClientMessage::Paste(text) = message {

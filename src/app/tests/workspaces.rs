@@ -764,6 +764,29 @@ fn opening_an_already_open_node_focuses_it_instead_of_duplicating() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn next_workspace_follows_the_order_the_sidebar_shows() {
+    let _env = crate::persist::test_env("cycle-display-order");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut app = App::new(120, 40, tx).unwrap();
+    assert!(app.create_workspace_at(std::env::temp_dir()));
+    assert!(app.create_workspace_at(std::env::temp_dir()));
+    // The checkout that runs the tests may itself be a linked worktree.
+    for workspace in &mut app.workspaces {
+        workspace.worktree = None;
+    }
+    app.workspaces[1].pinned = true;
+    app.active_ws = 1;
+    let mut seen = vec![];
+    for _ in 0..3 {
+        app.cycle_workspace(1);
+        seen.push(app.active_ws);
+    }
+    assert_eq!(seen, [0, 2, 1], "the pinned workspace is listed first");
+    app.cycle_workspace(-1);
+    assert_eq!(app.active_ws, 2);
+}
+
 /// Selecting a workspace without tabs used to make the next frame index an
 /// empty tab list and panic. Clicks, cycling and the API now skip it.
 #[test]

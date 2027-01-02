@@ -50,7 +50,7 @@ mod git;
 mod input;
 pub(crate) mod io_jobs;
 mod keys;
-pub(crate) use keys::is_ctrl_chord;
+pub(crate) use keys::{build_direct_keymap, direct_command, is_ctrl_chord};
 pub(crate) mod line_edit;
 mod mission;
 mod modules;
@@ -137,8 +137,6 @@ pub(crate) use search::PaneSearchOwner;
 pub use search::{GlobalSearch, SearchFlash};
 pub(crate) use search::{PaneSearch, PaneSearchMatch};
 
-#[cfg(test)]
-pub(crate) use keys::build_direct_keymap;
 pub use keys::{key_reference_rows, presets, Cmd, PrefixSpec};
 pub use modules::ModuleMenuAction;
 pub use picker::{FolderPicker, PickerHit, Row};
